@@ -40,6 +40,24 @@ while giving instructions:
 cat data.json | gemini.py -p "Analyze this JSON data." -o report.md --json
 ```
 
+## Gemini Agent (Android app, headless via adb)
+
+```bash
+gemini-cli --agent "reply exactly OK"            # -> {"ok":true,...,"agent":true}
+gemini-cli --agent --agent-fresh -o out.md "..."  # force-stop apps first
+```
+
+- Android-only surface (Gemini App -> AGSA "Gemini Spark"/Agent, gRPC `RobinService`).
+  Web `Chat | Task` mode uses the same backend (see docs/agent-backend.md).
+- Drives the phone: sidebar entry (Agent/Spark) -> type prompt -> send -> poll
+  `uiautomator dump` until reply text stabilises (2 equal dumps).
+- Needs adb + enabled debugging; device from `--agent-device` / `ANDROID_SERIAL`
+  / first wireless transport.
+- ASCII prompts only (`NON_ASCII` error). No root / no tokens.
+- Errors surface as `AGENT_FAILED` with inner code (`NO_DEVICE`,
+  `DEVICE_NOT_FOUND`, `NO_MENU`, `NO_AGENT_ENTRY`, `TASK_ROW_NOT_FOUND`,
+  `TIMEOUT`).
+
 ## Output parsing
 
 Stdout is always valid JSON:

@@ -301,6 +301,32 @@ gemini-cli --create-gem "MyBot" -p "You are a helpful assistant"
 gemini-cli --delete-gem abc123def456
 ```
 
+## Gemini Agent (Android app / web Task mode)
+
+Gemini Agent (the app's Agent tab / **Gemini Spark** beta, and the web
+**Task** mode) is the same server-side backend (codename Remy/Vega). The app
+surface exists only inside the Gemini Android app (Google app AGSA, gRPC
+`RobinService`); web exposes the same backend through the `Chat | Task` toggle
+on gemini.google.com (no phone/adb needed) — see `docs/agent-backend.md`.
+
+`gemini.py` has an adb headless driver for the app surface: it opens the sidebar
+entry (`Agent` or `Spark`), types the prompt, sends, then polls `uiautomator
+dump` until the reply stabilises.
+
+```bash
+gemini-cli --agent "check my calendar tomorrow"
+gemini-cli --agent --agent-fresh -o out.md "run a task"     # cold start
+gemini-cli --agent --agent-device 192.168.0.x:PORT -p "prompt" --agent-timeout 300
+```
+
+- Needs `adb` on PATH (or `ADB_BIN`) + a phone with wireless/USB debugging on
+  and a Gemini account where the Agent/Spark surface is available.
+- Device pick: `--agent-device` → `ANDROID_SERIAL`/`GEMINI_AGENT_DEVICE` →
+  first wireless adb transport.
+- Same pointer JSON: `{"ok":true,"f":"./out.md","s":123,"agent":true,"t":37.5,"dev":"<serial>"}`
+- ASCII-only prompts (`adb shell input text` cannot type non-ASCII → `NON_ASCII`).
+- No root, no tokens, no MITM. Each run creates one task in the phone's agent dashboard.
+
 ## Design Principles
 
 - **Token-efficient**: stdout is always compact JSON (~60-80 chars), full

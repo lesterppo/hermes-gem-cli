@@ -11,7 +11,7 @@ Output: {"ok":true,"f":"./out.md","s":1234,"b":2,"imgs":3,
 
 Repo: lesterppo/hermes-gem-cli (primary), lesterppo/gemini-web-cli (historical)
 """
-import asyncio, argparse, contextvars, json, os, re, subprocess, sys, time, webbrowser
+import asyncio, argparse, contextvars, json, os, re, shutil, shlex, subprocess, sys, time, webbrowser, xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -84,7 +84,8 @@ try:
 except ImportError:
     # Exiting here is right for the CLI, but it also kills anything that merely
     # IMPORTS this module (tests, tooling) — so only the entry point exits.
-    if __name__ == "__main__":
+    # --agent drives the Android app over adb and needs none of the web deps.
+    if __name__ == "__main__" and not any(a == "--agent" for a in sys.argv[1:]):
         print(json.dumps({"ok": False, "err": "DEP_MISSING",
                           "msg": "gemini-webapi not installed. Run: pip install gemini-webapi"}))
         sys.exit(1)
@@ -1046,6 +1047,323 @@ def fail(code: str, msg: str, extra: dict | None = None):
     if extra: out.update(extra)
     print(json.dumps(out)); sys.exit(1)
 
+# ── Gemini Agent (Android-only surface) headless via ADB ─────
+# The Agent tab / Gemini Spark beta (AGSA "Robin"/"Remy", gRPC RobinService)
+# exists only inside the Gemini Android app — no web/API equivalent. This driver
+# runs it headlessly over adb: launch app, open sidebar entry (Agent / Spark),
+# type prompt, send, then poll uiautomator dumps until the reply stabilises.
+# No root, no MITM, no tokens.
+
+def _agent_adb_bin() -> str:
+    for c in (os.getenv("ADB_BIN"), shutil.which("adb"),
+              str(Path.home() / "android-sdk/platform-tools/adb")):
+        if c and Path(c).exists():
+            return c
+    raise RuntimeError("ADB_NOT_FOUND: adb binary not found (set ADB_BIN)")
+
+
+def _agent_agent_adb_bin() -> str:
+    for c in (os.getenv("ADB_BIN"), shutil.which("adb"),
+              str(Path.home() / "android-sdk/platform-tools/adb")):
+        if c and Path(c).exists():
+            return c
+    raise RuntimeError("ADB_NOT_FOUND: adb binary not found (set ADB_BIN)")
+
+
+class AgentAdb:
+    GEMINI_PKG = "com.google.android.apps.bard"
+    AGSA_PKG = "com.google.android.googlequicksearchbox"
+
+    def __init__(self, serial: str | None = None):
+        self.adb = _agent_adb_bin()
+        self.serial = self._pick_serial(serial)
+
+    # ── transport ────────────────────────────────────────────
+    def shell(self, *args, timeout=40) -> str:
+        r = subprocess.run([self.adb, "-s", self.serial, "shell",
+                            " ".join(shlex.quote(str(a)) for a in args)],
+                           capture_output=True, timeout=timeout)
+        return r.stdout.decode("utf-8", "replace")
+
+    def keyevent(self, code):
+        self.shell("input", "keyevent", str(code))
+
+    def tap(self, x, y):
+        self.shell("input", "tap", str(x), str(y))
+
+    def _pick_serial(self, explicit: str | None) -> str:
+        out = subprocess.run([self.adb, "devices", "-l"], capture_output=True,
+                             text=True, timeout=20).stdout
+        serials = [ln.split()[0] for ln in out.splitlines()[1:]
+                   if len(ln.split()) >= 2 and ln.split()[1] == "device"]
+        if not serials:
+            raise RuntimeError("NO_DEVICE: no adb device in 'device' state "
+                               "(enable wireless debugging on the phone)")
+        env = explicit or os.getenv("ANDROID_SERIAL") or os.getenv("GEMINI_AGENT_DEVICE")
+        if env:
+            if env in serials:
+                return env
+            raise RuntimeError("DEVICE_NOT_FOUND: " + env + " not in " + ",".join(serials))
+        tcp = [s for s in serials if ":" in s]
+        return (tcp or serials)[0]
+
+    # ── screen state ─────────────────────────────────────────
+    def focus(self) -> str:
+        out = self.shell("dumpsys", "window", "displays")
+        m = re.search(r"mCurrentFocus=Window\{[^}]*\}", out)
+        return m.group(0) if m else out[:120]
+
+    def wake(self):
+        if "mWakefulness=Awake" not in self.shell("dumpsys", "power"):
+            self.keyevent(224)  # WAKEUP
+            time.sleep(1)
+        self.shell("wm", "dismiss-keyguard")
+        time.sleep(0.5)
+
+    # ── uiautomator ──────────────────────────────────────────
+    def dump_nodes(self, retries=4) -> list[dict]:
+        xml = ""
+        for _ in range(retries):
+            if "dumped" in self.shell("uiautomator", "dump", "--compressed", "/sdcard/ui.xml"):
+                xml = self.shell("cat", "/sdcard/ui.xml")
+                break
+            time.sleep(1)
+        try:
+            root = ET.fromstring(xml)
+        except Exception:
+            raise RuntimeError("UI_DUMP_FAILED: uiautomator dump did not succeed")
+        out = []
+        for el in root.iter("node"):
+            a = el.attrib
+            b = [int(v) for v in re.findall(r"-?\d+", a.get("bounds", "[0,0][0,0]"))]
+            out.append({"t": a.get("text", ""), "d": a.get("content-desc", ""),
+                        "id": a.get("resource-id", ""),
+                        "cls": a.get("class", "").split(".")[-1], "b": b})
+        return out
+
+    @staticmethod
+    def center(n):
+        b = n["b"]
+        return (b[0] + b[2]) // 2, (b[1] + b[3]) // 2
+
+    def tap_node(self, n):
+        x, y = self.center(n)
+        self.tap(x, y)
+
+    @staticmethod
+    def _clean(s: str) -> str:
+        return s.replace("\u2060", "").strip()
+
+    # ── surface detection ────────────────────────────────────
+    def _is_dashboard(self, nodes) -> bool:
+        return any("agent_dashboard_compose_content" in n["id"] for n in nodes) or \
+               any(n["t"] in ("描述任務", "Describe a task", "Describe task") for n in nodes)
+
+    def _is_thread(self, nodes) -> bool:
+        return any(n["d"] == "打開任務" for n in nodes)
+
+    # ── navigation ───────────────────────────────────────────
+    def open(self, fresh=False, timeout=40) -> tuple[list[dict], str]:
+        """Ensure the app shows an Agent surface. Returns (nodes, 'dashboard'|'thread')."""
+        self.wake()
+        if fresh:
+            self.shell("am", "force-stop", self.GEMINI_PKG)
+            self.shell("am", "force-stop", self.AGSA_PKG)
+            end = time.time() + 8
+            while time.time() < end and self.AGSA_PKG in self.focus():
+                time.sleep(0.5)
+            time.sleep(1)
+        if self.AGSA_PKG not in self.focus():
+            self.shell("monkey", "-p", self.GEMINI_PKG, "-c",
+                       "android.intent.category.LAUNCHER", "1")
+            end, hits = time.time() + timeout, 0
+            while time.time() < end:
+                if self.AGSA_PKG in self.focus():
+                    hits += 1
+                    if hits >= 2:
+                        break
+                else:
+                    hits = 0
+                time.sleep(1)
+            if hits < 2 and self.AGSA_PKG not in self.focus():
+                raise RuntimeError("LAUNCH_FAILED: " + self.focus())
+            time.sleep(3)
+        nodes = self.dump_nodes()
+        # task chat view (beta): back to dashboard for a fresh prompt
+        back = next((n for n in nodes if n["d"] in ("返回", "Back")), None)
+        if back is not None and not self._is_dashboard(nodes) and not self._is_thread(nodes):
+            self.tap_node(back); time.sleep(2)
+            nodes = self.dump_nodes()
+        if self._is_dashboard(nodes):
+            return nodes, "dashboard"
+        if self._is_thread(nodes):
+            return nodes, "thread"
+        # legacy task sheet open? close it
+        ct = next((n for n in nodes if n["d"] in ("閂埋任務", "Close tasks")), None)
+        if ct is not None:
+            self.tap_node(ct); time.sleep(2)
+            nodes = self.dump_nodes()
+            if self._is_dashboard(nodes): return nodes, "dashboard"
+            if self._is_thread(nodes): return nodes, "thread"
+        # open side drawer
+        if not any(n["t"] in ("Agent", "Spark") for n in nodes):
+            menu = next((n for n in nodes if n["d"] in (
+                "開啟側欄", "開啟導覽選單", "導覽選單", "Open navigation",
+                "Navigation menu", "Show navigation drawer")), None)
+            if menu is None:
+                raise RuntimeError("NO_MENU: cannot find navigation menu button | " +
+                                   " ".join(n["t"] for n in nodes if n["t"])[:120])
+            self.tap_node(menu); time.sleep(2)
+            nodes = self.dump_nodes()
+        entry = next((n for n in nodes if n["t"] in ("Agent", "Spark")), None)
+        if entry is None:
+            labels = [n["t"] for n in nodes if n["t"]][:25]
+            raise RuntimeError("NO_AGENT_ENTRY: sidebar has no Agent/Spark item | " +
+                               " ".join(labels)[:200])
+        self.tap_node(entry)
+        end = time.time() + 25
+        while time.time() < end:
+            time.sleep(1.5)
+            nodes = self.dump_nodes()
+            if self._is_dashboard(nodes):
+                return nodes, "dashboard"
+            if self._is_thread(nodes):
+                return nodes, "thread"
+        raise RuntimeError("AGENT_UI_NOT_REACHED: " +
+                           " ".join(n["t"] for n in nodes if n["t"])[:120])
+
+    # ── typing ───────────────────────────────────────────────
+    def _type(self, text: str):
+        if any(ord(ch) > 126 for ch in text):
+            raise RuntimeError("NON_ASCII: adb `input text` cannot type non-ASCII — "
+                               "use an ASCII prompt or the phone UI")
+        safe = text.replace(" ", "%s")
+        safe = re.sub(r"[\"'`$\\|&<>;()\[\]{}*?#~]", " ", safe)
+        safe = re.sub(r"\s+", "%s", safe)
+        self.shell("input", "text", safe)
+
+    def _submit(self, prompt: str, nodes, verbose=False):
+        ed = next((n for n in nodes if "chat_input" in n["id"] and n["cls"] == "EditText"), None) \
+             or next((n for n in nodes if n["cls"] == "EditText"), None)
+        if ed is None:
+            raise RuntimeError("NO_INPUT: agent input field not found")
+        self.tap_node(ed); time.sleep(1)
+        self._type(prompt)
+        time.sleep(1)
+        nodes = self.dump_nodes()
+        sb = next((n for n in nodes if n["d"] in ("發送", "Send")), None) \
+             or next((n for n in nodes if "send_button" in n["id"]), None)
+        if sb is None:
+            raise RuntimeError("NO_SEND: send button not found")
+        self.tap_node(sb)
+        if verbose:
+            print("[adb_agent] submitted", file=sys.stderr)
+
+    # ── main: send + wait ────────────────────────────────────
+    def send(self, prompt: str, timeout: int = 300, poll: float = 2.0,
+             fresh: bool = False, verbose: bool = False) -> dict:
+        t0 = time.time()
+        nodes, mode = self.open(fresh=fresh)
+        prompt_norm = self._clean(prompt)
+        base = set(self._clean(n["t"]) for n in nodes if n["t"])
+        self._submit(prompt, nodes, verbose=verbose)
+
+        if mode == "dashboard":
+            def _is_time(t):
+                return bool(re.fullmatch(
+                    r"(剛剛|Just now|今天|昨天|Yesterday|Today|\d+\s*(秒|分鐘|小時|天|週)前|"
+                    r"\d+\s*(sec|min|hour|day|week)s?\s*ago|\d{1,2}:\d{2})", t))
+
+            deadline = time.time() + timeout
+            opened = False
+            for attempt in range(3):
+                row = None
+                by_end = min(deadline, time.time() + 45)
+                while time.time() < by_end and row is None:
+                    time.sleep(poll)
+                    nodes = self.dump_nodes()
+                    if self._is_dashboard(nodes):
+                        titles = [n for n in nodes if n["t"] and 470 < n["b"][1] < 900
+                                  and not _is_time(self._clean(n["t"]))
+                                  and self._clean(n["t"]) not in (
+                                      "Initializing task", "全部", "已預定", "需要輸入資料",
+                                      "進行中", "已完成")]
+                        if titles:
+                            fresh = any(re.search(r"(剛剛|Just now)", n["t"]) for n in nodes) \
+                                or any(self._clean(n["t"]) not in base for n in titles)
+                            if fresh:
+                                row = min(titles, key=lambda n: n["b"][1])
+                if row is None:
+                    raise RuntimeError("TASK_ROW_NOT_FOUND: new task did not appear on dashboard")
+                self.tap_node(row)
+                time.sleep(2)
+                nodes = self.dump_nodes()
+                um = next((n for n in nodes if "user_message_text" in n["id"]), None)
+                if um is not None and self._clean(um["t"]) == prompt_norm:
+                    opened = True
+                    if verbose:
+                        print(f"[adb_agent] opened own task ({time.time()-t0:.0f}s)", file=sys.stderr)
+                    break
+                # opened a different task (title collision / list shifted): go back
+                back = next((n for n in nodes if n["d"] in ("返回", "Back")), None)
+                if back is not None:
+                    self.tap_node(back); time.sleep(2)
+            if not opened:
+                raise RuntimeError("TASK_OPEN_FAILED: could not open the new task's chat view")
+            last, stable = None, 0
+            while time.time() < deadline:
+                time.sleep(poll)
+                nodes = self.dump_nodes()
+                texts = [self._clean(n["t"]) for n in nodes
+                         if "assistant_robin_text" in n["id"] and n["t"]]
+                joined = "\n".join(texts).strip()
+                generating = any("停止" in n["d"] or "Stop" in n["d"] for n in nodes) or \
+                             any("cancel" in n["id"].lower() for n in nodes)
+                if verbose:
+                    print(f"[adb_agent] t={time.time()-t0:.0f}s len={len(joined)} gen={generating}",
+                          file=sys.stderr)
+                if joined:
+                    if joined == last:
+                        stable += 1
+                    else:
+                        stable, last = 0, joined
+                    if stable >= 2 and not generating:
+                        return {"text": joined, "elapsed": round(time.time() - t0, 1),
+                                "surface": "dashboard"}
+            raise RuntimeError(f"TIMEOUT: no stable agent reply after {timeout}s")
+
+        # legacy thread surface: diff TextViews against pre-send baseline
+        last, stable, new = None, 0, []
+        end = time.time() + timeout
+        while time.time() < end:
+            time.sleep(poll)
+            nodes = self.dump_nodes()
+            cur = [self._clean(n["t"]) for n in nodes if n["t"]]
+            seen = set()
+            new = []
+            for t in cur:
+                if not t or t == prompt_norm or t in base or t in seen:
+                    continue
+                seen.add(t)
+                if re.fullmatch(r"(今天|Yesterday|Today).{0,3}\d{1,2}:\d{2}|\d{1,2}:\d{2}|"
+                                r"\d{1,2}月\d{1,2}日.*", t) or t in ("問 Gemini", "Ask Gemini"):
+                    continue
+                new.append(t)
+            generating = any("停止" in n["d"] or "Stop" in n["d"] for n in nodes)
+            joined = "\n".join(new)
+            if verbose:
+                print(f"[adb_agent] t={time.time()-t0:.0f}s len={len(joined)} gen={generating}",
+                      file=sys.stderr)
+            if joined:
+                if joined == last:
+                    stable += 1
+                else:
+                    stable, last = 0, joined
+                if stable >= 2 and not generating:
+                    return {"text": joined.strip(), "elapsed": round(time.time() - t0, 1),
+                            "surface": "thread"}
+        raise RuntimeError(f"TIMEOUT: no stable agent reply after {timeout}s")
+
 # ── Main CLI class ───────────────────────────────────────────
 
 class GeminiCLI:
@@ -1133,6 +1451,8 @@ class GeminiCLI:
   gemini -p "prompt" --temporary                       # temporary chat
   gemini -p "prompt" --show-thoughts -m thinking       # show thinking traces
   gemini -p "hi" --save-videos ./vids                  # save Veo videos
+  gemini --agent "check my calendar tomorrow"         # Gemini Agent (Android app via adb)
+  gemini --agent --agent-fresh -o out.md "run a task"  # relaunch app, save reply
 
 Output: compact JSON pointer on stdout, full response on disk.""")
         
@@ -1205,6 +1525,14 @@ Output: compact JSON pointer on stdout, full response on disk.""")
         p.add_argument("--save-media", metavar="DIR", help="Save generated media (audio/video) to DIR")
         # Chat modes
         p.add_argument("--temporary", action="store_true", help="Temporary chat (not saved to history)")
+        p.add_argument("--agent", action="store_true", dest="agent_mode",
+                       help="Run the prompt on Gemini Agent (Android app via adb, headless)")
+        p.add_argument("--agent-device", metavar="SERIAL", dest="agent_device",
+                       help="adb serial for --agent (default: ANDROID_SERIAL or first device)")
+        p.add_argument("--agent-timeout", type=int, default=300, metavar="SEC",
+                       dest="agent_timeout", help="Agent reply timeout (default 300)")
+        p.add_argument("--agent-fresh", action="store_true", dest="agent_fresh",
+                       help="Force-stop Gemini/Google app before driving --agent")
         p.add_argument("--show-thoughts", action="store_true", help="Include thinking traces in output")
         # Additional fetchers
         p.add_argument("--fetch-latest", dest="fetch_latest_id", metavar="CID", help="Fetch latest turn for chat CID")
@@ -1229,6 +1557,39 @@ Output: compact JSON pointer on stdout, full response on disk.""")
         if self.raw_mode:
             _loguru.logger.remove()
             _loguru.logger.add(sys.stderr, level="CRITICAL")
+
+        # ── Standalone: --agent (Gemini Agent on Android via adb, headless) ──
+        if args.agent_mode:
+            parts = ([args.url] if args.url else []) + list(args.prompt or [])
+            prompt = (args.prompt_flag or " ".join(parts)).strip()
+            if not prompt and not sys.stdin.isatty():
+                prompt = _read_stdin_if_piped()
+            if not prompt:
+                fail("NO_PROMPT", "No prompt for --agent.")
+            if any(ord(ch) > 126 for ch in prompt):
+                fail("NON_ASCII", "adb `input text` cannot type non-ASCII — "
+                     "use an ASCII prompt (the Agent UI on the phone accepts text normally).")
+            if args.brief:
+                prompt = "Be concise. " + prompt
+            try:
+                ag = AgentAdb(args.agent_device)
+                self.log(f"agent via {ag.serial}")
+                res = ag.send(prompt, timeout=args.agent_timeout, fresh=args.agent_fresh,
+                              verbose=not self.raw_mode)
+            except Exception as e:
+                fail("AGENT_FAILED", str(e)[:300])
+            ext = ".json" if args.json_out else ".md"
+            out_path = Path(args.output) if args.output else Path(
+                f"/tmp/gemini-agent-{datetime.now().strftime('%Y%m%d-%H%M%S')}{ext}")
+            if args.json_out:
+                out_path.write_text(json.dumps({"ok": True, "text": res["text"], "agent": True},
+                                               ensure_ascii=False, indent=2), encoding="utf-8")
+            else:
+                out_path.write_text(res["text"], encoding="utf-8")
+            print(json.dumps({"ok": True, "f": self._short(out_path),
+                              "s": out_path.stat().st_size, "agent": True,
+                              "t": res["elapsed"], "dev": ag.serial}))
+            return
 
         # ── Standalone: --init ──
         if args.init:

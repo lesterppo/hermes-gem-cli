@@ -99,6 +99,23 @@ gem-cli --init            # Cache tokens from browser
 gem-cli --login           # Interactive browser login
 ```
 
+## Gemini Agent (Android app via adb / web Task mode)
+
+Gemini Agent (Agent tab / **Gemini Spark** beta) = same Remy/Vega backend as web
+`Chat | Task` mode; the app surface is Android-only, no web API equivalent.
+`--agent` drives the app headlessly over adb.
+
+```bash
+gemini --agent "check my calendar tomorrow"
+gemini --agent --agent-fresh -o out.md "run a task"
+gemini --agent-device <serial> --agent-timeout 300 -p "prompt"
+```
+
+Pointer: `{"ok":true,"f":"./out.md","s":14,"agent":true,"t":36.6,"dev":"<serial>"}`
+ASCII prompts only — non-ASCII returns `{"ok":false,"err":"NON_ASCII"}`.
+Errors: `NO_DEVICE`, `DEVICE_NOT_FOUND`, `NO_AGENT_ENTRY`, `TASK_ROW_NOT_FOUND`,
+`TIMEOUT`, `AGENT_FAILED` (wrapped).
+
 ## Agent-Optimized Flags
 
 Always use these for token-efficient agent interaction:
@@ -113,6 +130,10 @@ Always use these for token-efficient agent interaction:
 | `--no-retry` | Fail fast on first error |
 | `--temporary` | Don't save to history (ephemeral) |
 | `--show-thoughts` | Include thinking traces when available |
+| `--agent` | Run prompt on Gemini Agent (Android app via adb, headless) |
+| `--agent-fresh` | Force-stop Gemini/Google app before `--agent` |
+| `--agent-timeout SEC` | Agent reply timeout (default 300) |
+| `--agent-device SERIAL` | adb serial for `--agent` |
 
 ## Output Format
 
@@ -178,6 +199,7 @@ Auth is resolved in priority order (no configuration needed):
 - Shared Gems may be deleted by owner — check with `--gem-info` first
 - Model list from `list_models()` returns display names, not model IDs; the CLI handles resolution automatically
 - `stdin` + `-p` now combined (fixed Aug 2026) — pipe data is appended to `-p` prompt
+- `--agent`: the sidebar entry is server-driven — it has shown as **Agent** (全新) and as **Spark (Beta 版本)** on the same account; the driver accepts both. Replies on the Spark dashboard surface come from `assistant_robin_text`; the legacy thread surface diffs new TextViews.
 
 ## Verification
 
