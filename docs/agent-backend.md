@@ -27,8 +27,9 @@ counterpart ("Task" mode) from the public client code and live traffic.
 | App sidebar entry | **Agent (全新)** or **Gemini Spark (BETA)** | server-driven label; opens agent dashboard/thread |
 | App composer toggle | `對話` / `任務` (Chat / Task) | inline task dispatch from chat |
 | Web | `gemini.google.com/app` composer `Chat` / `Task` | web Task mode = same backend |
-| Web pages | `/scheduled`, `/customize` (Discover/Connectors/Skills), `/saved-info` | `/agent` and `/spark` redirect to `/app` |
-| Settings | `gemini.google.com/remote-browser-data` | reached from app `任務設定` in a Custom Tab; titled "Gemini Spark Settings" on web |
+| Web Agent | sidebar **Agent** (NEW, first item) → `/agent` | live 2026-12-22 (ppoppo2051 free); thread, not dashboard — see below |
+| Web pages | `/scheduled`, `/customize` (Discover/Connectors/Skills), `/saved-info` | `/agent` resolves since 2026-12-22 (previously redirected to `/app`) |
+| Settings | `/gemini-spark` (task settings), `/browser-settings`, `/channels`; older `remote-browser-data` | `/gemini-spark`: Use task mode, Get proactive help, channels, task memory, delete remote code-execution data |
 
 ## Transport
 
@@ -95,7 +96,8 @@ No root/tokens needed: drive the UI over adb (`uiautomator dump` + `input tap/te
   cookies; headed Chrome + injected browser cookies works (same `/app` session shows
   the task list).
 - Web has `/scheduled` (BETA) with the same suggested tasks as the app task sheet;
-  `/agent` and `/spark` redirect to `/app` for this account.
+  `/agent` and `/spark` redirected to `/app` for this account (Dec 17) —
+  `/agent` resolves since 2026-12-22 (see Web Agent section).
 
 ## Memory & remote VM
 
@@ -122,10 +124,48 @@ No root/tokens needed: drive the UI over adb (`uiautomator dump` + `input tap/te
   `ListCustomMcpServers`, `CreateCustomMcpServer`, `UpdateCustomMcpServer`,
   `DeleteCustomMcpServer`, `InitiateCustomMcpAuth`, `GetCustomMcpRegistrationConfig`.
 
+## Web Agent tab — live 2026-12-22 (ppoppo2051, free tier)
+
+- Sidebar: **Agent** NEW (first), New chat, Library, Images, Scheduled,
+  Customize, More (Videos, Labs), Notebooks, All/Recent. **No Daily brief.**
+  `/app` H1 "Try your new agent", composer keeps Auto model + Chat|Task.
+- `/agent` is a conversation **thread**: H1 Agent, avatar "Agent, open
+  activity" → Activity panel (status "Standing by", 5 rotating/personalized
+  Suggested cards), composer "Ask Gemini" (placeholder alternates "Type @
+  for connectors, skills and more"), `+` = Upload files / Add from Drive /
+  Google Photos, Dictate, **no model picker, no Chat|Task toggle**.
+  Ideas cards e.g. Organize my subscriptions / Recommend wellness tips /
+  Recommend local events.
+- Onboarding (first run): consent card "Hand off tasks to Gemini" →
+  **mandatory** Connect Gmail/Calendar/Drive (Workspace; "Not now" loops to
+  "you'll need to select continue") → all set, proactive check-ins.
+- Live send: "Reply exactly AGENT_WEB_OK…" → exact reply in seconds, pill
+  "Working on it" (follow-up "Figuring this out", exact `AGENT_WEB_OK_2`),
+  URL stays `/agent` (no id), **no Recent-chats entry, Activity still
+  "Standing by" with only Suggested cards — trivial replies create no
+  visible task card**. No approval prompts, no stop/pause seen.
+- `@` menu = Mentions: Connectors (Google Keep, Google Tasks, Gemini
+  Notebook, Gmail, Google Calendar) + Styles (monochrome, goldenhour,
+  motionblur, bluehour, nighttime) — **no skills** despite the placeholder.
+  Message options: Copy / Listen / Report legal issue, Good/Bad response.
+- Customize: Discover / Connectors (Installed 4: Workspace, Notebook,
+  Password Manager, Verify AI; All 71; +Custom) / Skills (All 9, Gems
+  migrated banner). `/scheduled` empty, filters All/Active/Paused/Completed,
+  composer "Describe a task". `/browser-settings` Permissions Allow;
+  `/channels` Email with Gemini on.
+- CLI: `gemini.py --agent-list/-get/-search/-schedules/-tasks/-vega-tasks/
+  -skills/-connectors` read via BrowserBatchRPC source-path `/agent`
+  (only ListRemyGoals payload proven; others unverified, clean errors).
+  `--agent-web` send + `--agent-pause/-resume/-confirm` fail
+  `*_UNVERIFIED` — payloads not decoded, no guessing on real tasks.
+  VM live 2026-12-22: reads reach server ~5s, HTTP 401 `AUTH_EXPIRED`
+  (stale Dec-9 cookies) — transport proven, fresh jar needed for GREEN.
+
 ## Limitations observed
 
-- Web Agent/Spark dashboard entry is not exposed in the sidebar (UI gated); Task mode
-  toggle + `/scheduled` + `/customize` are the reachable web surfaces.
+- ~~Web Agent/Spark dashboard entry is not exposed in the sidebar~~ —
+  superseded 2026-12-22: Agent tab is in the web sidebar (above); it is a
+  thread, and trivial replies surface no task card / Recent entry.
 - Device tools (phone location/schedules) are app-only.
 - Web task send was exercised through the UI; raw batchexecute payload shapes for the
   task-send path were not decoded (requests are gzipped). Read RPCs (`ListRemyGoals`)

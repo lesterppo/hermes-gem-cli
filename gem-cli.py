@@ -1023,12 +1023,20 @@ Output: compact JSON pointer on stdout, full response on disk.""")
                          or re.fullmatch(r"[A-Za-z0-9_-]{5,20}", args.url or "")):
             args.prompt = args.url.split() + list(args.prompt)
             args.url = None
+        elif (args.deep_research or args.resume_session or args.image_gen) \
+                and args.url and not args.prompt_flag \
+                and not args.url.startswith(("http://", "https://")) \
+                and (args.resume_session or not args.prompt):
+            # Standalone modes need no Gem: lone positional = topic/follow-up
+            # (`--deep-research topic` -> NO_PROMPT before, deep test 2026-12-22).
+            args.prompt = args.url.split() + list(args.prompt)
+            args.url = None
         # --img / --img-gen / --video / --music / --deep-research / --resume are standalone
         # modes: they run direct (gem-less) when no Gem is given, the same
         # way gemini.py runs them. (Before this, `--resume <cid>` without
         # a Gem failed NO_URL even though resume needs no Gem.)
         if not args.url and not (args.image_prompt or args.image_gen or args.video_prompt or args.music_prompt or args.deep_research or args.resume_session):
-            parser.print_help()
+            parser.print_help(sys.stderr)  # stdout stays pure pointer JSON
             fail("NO_URL", "Shared Gem URL or Gem ID is required.")
 
         # ── Handle --gem-info (needs URL but no prompt, needs auth) ──
@@ -1101,6 +1109,12 @@ Output: compact JSON pointer on stdout, full response on disk.""")
 
         if args.brief and prompt and not prompt.lower().startswith("be concise"):
             prompt = "Be concise. " + prompt
+
+        # Missing upload files fail before auth/network (deep test 2026-12-22).
+        for _img in args.images:
+            if not Path(_img).exists(): fail("FILE_NOT_FOUND", f"Image not found: {_img}")
+        for _f in args.files:
+            if not Path(_f).exists(): fail("FILE_NOT_FOUND", f"File not found: {_f}")
 
         # ── 5-tier auth ──
         sid, ts = resolve_auth(

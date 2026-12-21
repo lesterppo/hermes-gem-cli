@@ -83,7 +83,8 @@ Functions:
 | Deep research | `--deep-research` | DEGRADED on the current build: plan creation returns empty, the fallback returns a stub — now fails `DR_FAILED` instead of `ok:true` |
 | Guided Learning | — | web-only, not exposed via WebAPI |
 | Notebooks | — | web-only |
-| Scheduled / Daily brief | — | web-only |
+| Scheduled | `--agent-schedules` (read) | web `/scheduled`; Daily brief is gone from the sidebar (2026-12-22) |
+| Agent (web `/agent`) | `--agent-list/-get/-search/-tasks/-skills/-connectors` (reads); `--agent-web` send UNVERIFIED | live 2026-12-22, see below |
 | Personal Intelligence (Labs), Skills, Avatar, Developer Mode | — | settings; web-only |
 | Add from Drive / Google Photos | — | web-only (CLI: local `-f` / `-i` upload only) |
 | Gems | Gem chat + `--create-gem` / `--delete-gem` / `--list-gems` | works |
@@ -301,13 +302,52 @@ gemini-cli --create-gem "MyBot" -p "You are a helpful assistant"
 gemini-cli --delete-gem abc123def456
 ```
 
-## Gemini Agent (Android app / web Task mode)
+## Gemini Agent (web `/agent`, Android app, web Task mode)
 
-Gemini Agent (the app's Agent tab / **Gemini Spark** beta, and the web
-**Task** mode) is the same server-side backend (codename Remy/Vega). The app
-surface exists only inside the Gemini Android app (Google app AGSA, gRPC
-`RobinService`); web exposes the same backend through the `Chat | Task` toggle
-on gemini.google.com (no phone/adb needed) — see `docs/agent-backend.md`.
+Gemini Agent (the app's Agent tab / **Gemini Spark** beta, web **Task** mode,
+and since 2026-12-22 the web **Agent** tab) is the same server-side backend
+(codename Remy/Vega) — see `docs/agent-backend.md`.
+
+**Web Agent (live-verified 2026-12-22, ppoppo2051 free tier):** sidebar
+"Agent" (NEW badge, first item) → `gemini.google.com/agent`, a conversation
+thread (not a dashboard): Activity panel ("Standing by", Suggested cards),
+composer "Ask Gemini" (`+` = Upload files/Add from Drive/Google Photos,
+Dictate; `@` = connectors + styles, no skills despite the placeholder; no
+model picker, no Chat|Task toggle). Onboarding: consent card → mandatory
+Connect Gmail/Calendar/Drive. Trivial replies (`AGENT_WEB_OK` exact, seconds)
+create **no Recent-chats entry and no visible task card**; URL stays `/agent`.
+Task settings: `/gemini-spark`; browser permissions `/browser-settings`;
+channels `/channels`; Customize = Discover/Connectors/Skills (Gems migrated
+to Skills); `/scheduled` lists scheduled tasks. Sidebar: Agent, New chat,
+Library, Images, Scheduled, Customize, More (Videos, Labs), Notebooks — no
+Daily brief.
+
+```bash
+gemini-cli --agent-list                 # ListRemyGoals GS7W1 (payload proven)
+gemini-cli --agent-get <goal-id>        # GetRemyGoal (payload unverified)
+gemini-cli --agent-search "calendar"    # SearchRemyGoals (unverified)
+gemini-cli --agent-schedules            # ListRemySchedules (unverified)
+gemini-cli --agent-tasks                # GetAllTasks (unverified)
+gemini-cli --agent-vega-tasks           # ListVegaTasks (unverified)
+gemini-cli --agent-skills               # ListManagedSkills (unverified)
+gemini-cli --agent-connectors           # ListCustomMcpServers (unverified)
+gemini-cli --agent-web "run a task"     # send: AGENT_SEND_UNVERIFIED (see below)
+gemini-cli --agent-pause <id>           # AGENT_MUTATION_UNVERIFIED
+```
+
+Reads go through browser-shaped batchexecute with source-path `/agent`;
+stdout is pointer JSON (`agent_web:true, action, rpc, n, payload_proven`),
+full payload + extracted items in the output file. Only `ListRemyGoals`'
+payload (`[]`) is proven; other read payloads are minimal evidenced shapes —
+a wrong shape fails clean (`AGENT_RPC_FAILED`/`AUTH_EXPIRED` naming the
+rpcid), never silently. The **send** payload (CreateTask `Jba3ib` /
+StreamGenerate task flag) and pause/resume/confirm payloads were never
+decoded (gzipped traffic), so those flags fail with explicit
+`*_UNVERIFIED` errors instead of guessing payloads that could act on real
+tasks — send via `--agent` (adb) or the web UI, read back with `--agent-list`.
+Live status 2026-12-22 from the VM: read RPCs reach the server in ~5s and
+fail `AUTH_EXPIRED` HTTP 401 with the stale Dec-9 cookie cache — transport
+proven, needs a fresh signed-in cookie jar to go GREEN.
 
 `gemini.py` has an adb headless driver for the app surface: it opens the sidebar
 entry (`Agent` or `Spark`), types the prompt, sends, then polls `uiautomator

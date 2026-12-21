@@ -700,12 +700,15 @@ _BROWSER_UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
 class BrowserBatchRPC:
     """Direct batchexecute client with full browser cookie set + browser-shaped payload."""
 
-    def __init__(self, sid: str, ts: str | None = None):
+    def __init__(self, sid: str, ts: str | None = None, source_path: str = "/app"):
         self.sid = sid
         self.ts = ts
         self.session = None
         self.at = None
         self.bl = ""
+        # Web Agent RPCs are issued from /agent in the browser; mirror that
+        # in source-path + Referer. Default /app keeps existing callers exact.
+        self.source_path = source_path if source_path.startswith("/") else "/" + source_path
 
     async def init(self):
         from curl_cffi.requests import AsyncSession
@@ -743,13 +746,13 @@ class BrowserBatchRPC:
         from urllib.parse import urlencode
         freq = json.dumps([[["%s" % rpcid, payload if isinstance(payload, str) else json.dumps(payload), None, "generic"]]])
         body = urlencode({
-            "rpcids": rpcid, "source-path": "/app", "bl": self.bl, "hl": "en",
+            "rpcids": rpcid, "source-path": self.source_path, "bl": self.bl, "hl": "en",
             "f.req": freq, "at": self.at,
         })
         headers = {
             "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
             "Origin": "https://gemini.google.com",
-            "Referer": "https://gemini.google.com/app",
+            "Referer": "https://gemini.google.com" + self.source_path,
             "X-Same-Domain": "1",
             "User-Agent": _BROWSER_UA,
         }
@@ -798,6 +801,109 @@ def _rpc_error_message(rpc_text: str) -> str | None:
     if m:
         return f"{m.group(2)} ({m.group(1)})"
     return None
+
+
+# ── Gemini Agent on the web (/agent, live 2026-12-22) ─────────
+# The web Agent tab (sidebar "Agent" NEW, gemini.google.com/agent) is a
+# conversation thread over the same Remy/Vega backend as the Android Agent
+# and web Task mode (docs/agent-backend.md). Read RPCs below go through
+# BrowserBatchRPC with source-path /agent. ONLY ListRemyGoals' payload ("[]")
+# is proven from live traffic; the other read payloads are the minimal
+# evidenced shapes ([id] / [query] / []) and are UNVERIFIED — they are
+# read-only, so a wrong shape surfaces as a clean AGENT_RPC_FAILED naming
+# the rpcid + server message, never a silent guess. The send path
+# (CreateTask Jba3ib / StreamGenerate RxAFq task flag) and the mutating
+# pause/resume/confirm payloads were never decoded (gzipped traffic), so
+# --agent-web / --agent-pause / --agent-resume / --agent-confirm fail with
+# explicit *_UNVERIFIED errors instead of inventing payloads that could
+# act on real tasks. Use --agent (adb, phone) or the web UI to send.
+AGENT_WEB_RPCS = {
+    # action: (rpcid, method, payload-builder, payload-proven?)
+    "list":       ("GS7W1", "ListRemyGoals",       lambda a: [], True),
+    "get":        ("mXV10b", "GetRemyGoal",        lambda a: [a], False),
+    "search":     ("cf1Ioc", "SearchRemyGoals",    lambda a: [a], False),
+    "schedules":  ("Ey90Ac", "ListRemySchedules",  lambda a: [], False),
+    "tasks":      ("XPSWpd", "GetAllTasks",        lambda a: [], False),
+    "vega-tasks": ("kSgaZb", "ListVegaTasks",      lambda a: [], False),
+    "skills":     ("cCSu7", "ListManagedSkills",   lambda a: [], False),
+    "connectors": ("SFvMZb", "ListCustomMcpServers", lambda a: [], False),
+}
+AGENT_WEB_MUTATIONS = {
+    "pause":   ("DH63Df", "PauseTask"),
+    "resume":  ("uFEB7", "ResumeTask"),
+    "confirm": ("ttdQDb", "ConfirmTask"),
+}
+
+def _agent_rpc_spec(action: str, arg: str | None = None) -> tuple:
+    """(rpcid, method, payload, proven) for a web-Agent read action."""
+    rpcid, method, build, proven = AGENT_WEB_RPCS[action]
+    return rpcid, method, build(arg), proven
+
+def _agent_items(payloads: list) -> list:
+    """Tolerant item extraction from Remy/Vega read payloads.
+
+    The exact goal-object shape is not pinned (only that ListRemyGoals
+    returns titles/ids/state/timestamps), so collect both dict-shaped
+    items ({id|goal_id|task_id, title|name, state|status}) and positional
+    rows ([id, title, state, ...]) wherever they nest. The raw payload is
+    always written to the output file, so nothing is lost if this misses.
+    """
+    items, seen = [], set()
+    def add(id_, title, state):
+        key = (str(id_), str(title))
+        if id_ and key not in seen:
+            seen.add(key)
+            items.append({"id": id_, "title": title or "", "state": state})
+    def walk(node, depth=0):
+        if depth > 8:
+            return
+        if isinstance(node, dict):
+            id_ = node.get("id") or node.get("goal_id") or node.get("task_id")
+            title = node.get("title") or node.get("name")
+            if id_ and (title or "state" in node or "status" in node):
+                add(id_, title, node.get("state", node.get("status")))
+            for v in node.values():
+                walk(v, depth + 1)
+        elif isinstance(node, list):
+            if (len(node) >= 2 and isinstance(node[0], str) and node[0]
+                    and isinstance(node[1], str) and node[1]
+                    and not node[0].startswith(("http://", "https://"))):
+                add(node[0], node[1],
+                    node[2] if len(node) > 2 and isinstance(node[2], (str, int)) else None)
+            for v in node:
+                walk(v, depth + 1)
+    for pb in payloads:
+        walk(pb)
+    return items
+
+def _agent_error_kind(msg: str) -> str:
+    m = (msg or "").lower()
+    if "snlm0e" in m or "unauthenticated" in m or "auth_expired" in m or "http 401" in m:
+        return "AUTH_EXPIRED"
+    if "timed out" in m or "timeout" in m:
+        return "TIMEOUT"
+    return "AGENT_RPC_FAILED"
+
+async def _agent_web_read(sid, ts, action: str, arg: str | None, timeout: int) -> dict:
+    """One web-Agent read RPC. Raises RuntimeError with a classified message;
+    empty payloads are a failed read, not an empty result (cf. --list-chats)."""
+    rpcid, method, payload, proven = _agent_rpc_spec(action, arg)
+    rpc = BrowserBatchRPC(sid, ts, source_path="/agent")
+    try:
+        await asyncio.wait_for(rpc.init(), timeout=timeout)
+        text = await asyncio.wait_for(rpc.rpc(rpcid, payload, retries=0), timeout=timeout)
+    except asyncio.TimeoutError:
+        raise RuntimeError(f"TIMEOUT: {method} ({rpcid}) exceeded {timeout}s")
+    finally:
+        await rpc.close()
+    payloads = _extract_rpc_payloads(text, rpcid)
+    if not payloads:
+        msg = _rpc_error_message(text)
+        raise RuntimeError(msg or f"{method} ({rpcid}) returned no data "
+                                  f"(payload shape {'proven' if proven else 'UNVERIFIED'})")
+    return {"action": action, "rpc": rpcid, "method": method,
+            "payload_proven": proven, "items": _agent_items(payloads),
+            "payloads": payloads}
 
 
 # ── Cookie helpers ───────────────────────────────────────────────
@@ -1047,9 +1153,10 @@ def fail(code: str, msg: str, extra: dict | None = None):
     if extra: out.update(extra)
     print(json.dumps(out)); sys.exit(1)
 
-# ── Gemini Agent (Android-only surface) headless via ADB ─────
+# ── Gemini Agent (Android app) headless via ADB ─────────────
 # The Agent tab / Gemini Spark beta (AGSA "Robin"/"Remy", gRPC RobinService)
-# exists only inside the Gemini Android app — no web/API equivalent. This driver
+# also lives on the web since 2026-12-22 (/agent; read RPCs above, send path
+# unverified). This driver
 # runs it headlessly over adb: launch app, open sidebar entry (Agent / Spark),
 # type prompt, send, then poll uiautomator dumps until the reply stabilises.
 # No root, no MITM, no tokens.
@@ -1061,13 +1168,6 @@ def _agent_adb_bin() -> str:
             return c
     raise RuntimeError("ADB_NOT_FOUND: adb binary not found (set ADB_BIN)")
 
-
-def _agent_agent_adb_bin() -> str:
-    for c in (os.getenv("ADB_BIN"), shutil.which("adb"),
-              str(Path.home() / "android-sdk/platform-tools/adb")):
-        if c and Path(c).exists():
-            return c
-    raise RuntimeError("ADB_NOT_FOUND: adb binary not found (set ADB_BIN)")
 
 
 class AgentAdb:
@@ -1453,6 +1553,14 @@ class GeminiCLI:
   gemini -p "hi" --save-videos ./vids                  # save Veo videos
   gemini --agent "check my calendar tomorrow"         # Gemini Agent (Android app via adb)
   gemini --agent --agent-fresh -o out.md "run a task"  # relaunch app, save reply
+  gemini --agent-list                                  # web Agent goals (ListRemyGoals)
+  gemini --agent-get <goal-id>                         # one web Agent goal
+  gemini --agent-search "calendar"                     # search web Agent goals
+  gemini --agent-schedules                             # web Agent schedules
+  gemini --agent-tasks                                 # web Agent tasks (GetAllTasks)
+  gemini --agent-skills                                # Agent skills (Gems migrated)
+  gemini --agent-connectors                            # custom MCP connectors
+  gemini --agent-web "run a task"                      # send: UNVERIFIED, fails clean
 
 Output: compact JSON pointer on stdout, full response on disk.""")
         
@@ -1533,6 +1641,32 @@ Output: compact JSON pointer on stdout, full response on disk.""")
                        dest="agent_timeout", help="Agent reply timeout (default 300)")
         p.add_argument("--agent-fresh", action="store_true", dest="agent_fresh",
                        help="Force-stop Gemini/Google app before driving --agent")
+        # Web Agent (/agent, live 2026-12-22): read RPCs via batchexecute.
+        # Send + pause/resume/confirm payloads are unverified — clean errors.
+        p.add_argument("--agent-web", dest="agent_web_prompt", metavar="PROMPT",
+                       help="Send a task to web Agent (send payload UNVERIFIED: fails AGENT_SEND_UNVERIFIED)")
+        p.add_argument("--agent-list", action="store_true", dest="agent_list",
+                       help="List web Agent goals (ListRemyGoals GS7W1)")
+        p.add_argument("--agent-get", dest="agent_get_id", metavar="ID",
+                       help="Get one web Agent goal (GetRemyGoal mXV10b, payload unverified)")
+        p.add_argument("--agent-search", dest="agent_search_query", metavar="QUERY",
+                       help="Search web Agent goals (SearchRemyGoals cf1Ioc, payload unverified)")
+        p.add_argument("--agent-schedules", action="store_true", dest="agent_schedules",
+                       help="List web Agent schedules (ListRemySchedules Ey90Ac, payload unverified)")
+        p.add_argument("--agent-tasks", action="store_true", dest="agent_tasks",
+                       help="List web Agent tasks (GetAllTasks XPSWpd, payload unverified)")
+        p.add_argument("--agent-vega-tasks", action="store_true", dest="agent_vega_tasks",
+                       help="List Vega tasks (ListVegaTasks kSgaZb, payload unverified)")
+        p.add_argument("--agent-skills", action="store_true", dest="agent_skills",
+                       help="List Agent skills (ListManagedSkills cCSu7, payload unverified)")
+        p.add_argument("--agent-connectors", action="store_true", dest="agent_connectors",
+                       help="List custom MCP connectors (ListCustomMcpServers SFvMZb, payload unverified)")
+        p.add_argument("--agent-pause", dest="agent_pause_id", metavar="ID",
+                       help="Pause an Agent task (payload UNVERIFIED: fails AGENT_MUTATION_UNVERIFIED)")
+        p.add_argument("--agent-resume", dest="agent_resume_id", metavar="ID",
+                       help="Resume an Agent task (payload UNVERIFIED: fails AGENT_MUTATION_UNVERIFIED)")
+        p.add_argument("--agent-confirm", dest="agent_confirm_id", metavar="ID",
+                       help="Confirm an Agent task (payload UNVERIFIED: fails AGENT_MUTATION_UNVERIFIED)")
         p.add_argument("--show-thoughts", action="store_true", help="Include thinking traces in output")
         # Additional fetchers
         p.add_argument("--fetch-latest", dest="fetch_latest_id", metavar="CID", help="Fetch latest turn for chat CID")
@@ -1589,6 +1723,67 @@ Output: compact JSON pointer on stdout, full response on disk.""")
             print(json.dumps({"ok": True, "f": self._short(out_path),
                               "s": out_path.stat().st_size, "agent": True,
                               "t": res["elapsed"], "dev": ag.serial}))
+            return
+
+        # ── Standalone: web Agent (/agent) ──
+        _agent_read = None
+        if args.agent_list: _agent_read = ("list", None)
+        elif args.agent_get_id: _agent_read = ("get", args.agent_get_id)
+        elif args.agent_search_query: _agent_read = ("search", args.agent_search_query)
+        elif args.agent_schedules: _agent_read = ("schedules", None)
+        elif args.agent_tasks: _agent_read = ("tasks", None)
+        elif args.agent_vega_tasks: _agent_read = ("vega-tasks", None)
+        elif args.agent_skills: _agent_read = ("skills", None)
+        elif args.agent_connectors: _agent_read = ("connectors", None)
+        if _agent_read or args.agent_web_prompt is not None or \
+                args.agent_pause_id or args.agent_resume_id or args.agent_confirm_id:
+            if args.agent_web_prompt is not None:
+                prompt = (args.agent_web_prompt or " ".join(args.prompt or [])).strip()
+                if not prompt:
+                    fail("NO_PROMPT", "No prompt for --agent-web.")
+                fail("AGENT_SEND_UNVERIFIED",
+                     "Web Agent send payload is not decoded (CreateTask Jba3ib / "
+                     "StreamGenerate RxAFq task flag; traffic gzipped). Refusing to "
+                     "guess a payload that could create real tasks. Send via "
+                     "--agent (adb phone driver) or https://gemini.google.com/agent; "
+                     "read back with --agent-list.",
+                     {"rpc": "Jba3ib", "retry": False})
+            for _name, _id in (("pause", args.agent_pause_id),
+                               ("resume", args.agent_resume_id),
+                               ("confirm", args.agent_confirm_id)):
+                if _id:
+                    _rpcid, _method = AGENT_WEB_MUTATIONS[_name]
+                    fail("AGENT_MUTATION_UNVERIFIED",
+                         f"{_method} ({_rpcid}) payload shape is not evidenced; "
+                         f"refusing to guess a payload that could act on task {_id}. "
+                         "Use the web Agent UI or the phone app.",
+                         {"rpc": _rpcid, "retry": False})
+            _action, _arg = _agent_read
+            sid, ts = resolve_auth(preferred_browser=args.browser or os.getenv("GEMINI_BROWSER"))
+            _t0 = time.time()
+            try:
+                res = await _agent_web_read(sid, ts, _action, _arg,
+                                            timeout=max(5, args.timeout))
+            except Exception as e:
+                _rpcid, _method, _, _proven = _agent_rpc_spec(_action, _arg)
+                fail(_agent_error_kind(str(e)), str(e)[:300],
+                     {"rpc": _rpcid, "method": _method,
+                      "payload_proven": _proven, "retry": False})
+            ext = ".json" if args.json_out else ".md"
+            out_path = Path(args.output) if args.output else Path(
+                f"/tmp/gemini-agent-web-{_action}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.json")
+            out_path.write_text(json.dumps(
+                {"ok": True, "agent_web": True, "action": _action,
+                 "rpc": res["rpc"], "method": res["method"],
+                 "payload_proven": res["payload_proven"],
+                 "items": res["items"], "payloads": res["payloads"]},
+                ensure_ascii=False, indent=2), encoding="utf-8")
+            print(json.dumps({"ok": True, "f": self._short(out_path),
+                              "s": out_path.stat().st_size, "agent_web": True,
+                              "action": _action, "rpc": res["rpc"],
+                              "n": len(res["items"]),
+                              "payload_proven": res["payload_proven"],
+                              "t": round(time.time() - _t0, 1)}))
             return
 
         # ── Standalone: --init ──
@@ -1963,10 +2158,9 @@ Output: compact JSON pointer on stdout, full response on disk.""")
                     turns = [t for pair in reversed(pairs) for t in pair]
                     if turns:
                         print(json.dumps({"ok": True, "chat": {
-                            "cid": args.read_chat_id, "turns": len(turns),
-                            "order": "oldest-first"}}))
-                        for t in turns:
-                            print(json.dumps(t, ensure_ascii=False))
+                            "cid": args.read_chat_id, "turns": turns,
+                            "total": len(turns),
+                            "order": "oldest-first"}}, ensure_ascii=False))
                     else:
                         fail("CHAT_NOT_FOUND", f"Chat {args.read_chat_id} not found or empty.")
                 finally:
@@ -2062,14 +2256,21 @@ Output: compact JSON pointer on stdout, full response on disk.""")
             pass  # url + separate prompt words — keep as-is
         elif args.gem_id and args.url and not args.prompt_flag:
             # -g given: the Gem is already chosen, so positionals dumped
-            # into args.url are prompt text — merge them, unless the url is
-            # a lone URL/id-like token with nothing after it (a stray Gem
-            # arg, dropped). Without the args.prompt check, an unquoted
-            # multi-word prompt lost its first word when it happened to
-            # match the id pattern (e.g. "Reply").
-            if args.prompt or not (args.url.startswith(("http://", "https://"))
-                                   or re.fullmatch(r"[A-Za-z0-9_-]{5,20}", args.url or "")):
-                args.prompt = args.url.split() + list(args.prompt)
+            # into args.url are prompt text — always merge them. The old
+            # "lone id-like token is a stray Gem arg" exception silently
+            # dropped single-word prompts (`-g <id> hello` -> NO_PROMPT,
+            # deep test 2026-12-22).
+            args.prompt = args.url.split() + list(args.prompt)
+            args.url = None
+        elif (args.deep_research or args.resume_session or args.image_gen) \
+                and args.url and not args.prompt_flag \
+                and not args.url.startswith(("http://", "https://")) \
+                and (args.resume_session or not args.prompt):
+            # Standalone modes need no Gem: a lone positional is the topic /
+            # follow-up, not a Gem id (`--deep-research topic` -> NO_PROMPT
+            # before, deep test 2026-12-22). --resume never takes a Gem, so
+            # merge all positional words there.
+            args.prompt = args.url.split() + list(args.prompt)
             args.url = None
         elif not args.gem_id and args.url and not args.prompt_flag \
                 and not (args.url.startswith(("http://", "https://"))
@@ -2116,6 +2317,13 @@ Output: compact JSON pointer on stdout, full response on disk.""")
 
         if args.brief and prompt and not prompt.lower().startswith("be concise"):
             prompt = "Be concise. " + prompt
+
+        # Missing upload files fail before auth/network (deep test 2026-12-22:
+        # a typo'd -f path used to surface as AUTH_EXPIRED).
+        for _img in args.images:
+            if not Path(_img).exists(): fail("FILE_NOT_FOUND", f"Image not found: {_img}")
+        for _f in args.files:
+            if not Path(_f).exists(): fail("FILE_NOT_FOUND", f"File not found: {_f}")
 
         # ── Handle --gem-info ──
         if args.gem_info:

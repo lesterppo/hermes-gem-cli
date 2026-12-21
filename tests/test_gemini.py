@@ -617,5 +617,153 @@ class TestMediaGeneration(unittest.TestCase):
         self.assertIn("limit", str(cm.exception))
 
 
+class TestAgentWeb(unittest.TestCase):
+    """Web Agent (/agent, live 2026-12-22): read RPCs via BrowserBatchRPC
+    source-path /agent; send + pause/resume/confirm payloads unverified."""
+
+    def test_flags_present_in_source(self):
+        src = inspect.getsource(g)
+        for flag in ("--agent-web", "--agent-list", "--agent-get",
+                     "--agent-search", "--agent-schedules", "--agent-tasks",
+                     "--agent-vega-tasks", "--agent-skills",
+                     "--agent-connectors", "--agent-pause", "--agent-resume",
+                     "--agent-confirm"):
+            self.assertIn('"%s"' % flag, src, "missing flag %s" % flag)
+
+    def test_rpc_specs(self):
+        self.assertEqual(g._agent_rpc_spec("list"),
+                         ("GS7W1", "ListRemyGoals", [], True))
+        self.assertEqual(g._agent_rpc_spec("get", "g1")[:3],
+                         ("mXV10b", "GetRemyGoal", ["g1"]))
+        self.assertEqual(g._agent_rpc_spec("search", "cal")[:3],
+                         ("cf1Ioc", "SearchRemyGoals", ["cal"]))
+        for action, rpcid in (("schedules", "Ey90Ac"), ("tasks", "XPSWpd"),
+                              ("vega-tasks", "kSgaZb"), ("skills", "cCSu7"),
+                              ("connectors", "SFvMZb")):
+            rid, _m, payload, proven = g._agent_rpc_spec(action)
+            self.assertEqual((rid, payload, proven), (rpcid, [], False))
+
+    def test_mutation_rpcids_named(self):
+        self.assertEqual(g.AGENT_WEB_MUTATIONS["pause"], ("DH63Df", "PauseTask"))
+        self.assertEqual(g.AGENT_WEB_MUTATIONS["resume"], ("uFEB7", "ResumeTask"))
+        self.assertEqual(g.AGENT_WEB_MUTATIONS["confirm"], ("ttdQDb", "ConfirmTask"))
+
+    def test_items_dict_shape(self):
+        payloads = [[{"goals": [
+            {"id": "g1", "title": "Check calendar", "state": "completed"},
+            {"goal_id": "g2", "name": "Tidy Drive", "status": 3}]}]]
+        items = g._agent_items(payloads)
+        self.assertEqual(items[0], {"id": "g1", "title": "Check calendar",
+                                    "state": "completed"})
+        self.assertEqual(items[1]["id"], "g2")
+
+    def test_items_positional_shape_and_dedupe(self):
+        payloads = [[[["g1", "Check calendar", "completed", 1700000000],
+                      ["g1", "Check calendar", "completed", 1700000000],
+                      ["https://example.com", "not a goal", None]]]]
+        items = g._agent_items(payloads)
+        self.assertEqual(items, [{"id": "g1", "title": "Check calendar",
+                                  "state": "completed"}])
+
+    def test_items_empty_payload_is_empty_not_crash(self):
+        self.assertEqual(g._agent_items([]), [])
+        self.assertEqual(g._agent_items([[[]]]), [])
+
+    def test_error_classification(self):
+        self.assertEqual(g._agent_error_kind(
+            "AUTH_EXPIRED: no SNlM0e in /app HTML"), "AUTH_EXPIRED")
+        self.assertEqual(g._agent_error_kind("UNAUTHENTICATED"), "AUTH_EXPIRED")
+        self.assertEqual(g._agent_error_kind(
+            "RPC GS7W1 failed: HTTP 401"), "AUTH_EXPIRED")  # live 2026-12-22
+        self.assertEqual(g._agent_error_kind(
+            "TIMEOUT: ListRemyGoals (GS7W1) exceeded 15s"), "TIMEOUT")
+        self.assertEqual(g._agent_error_kind(
+            "ListRemyGoals (GS7W1) returned no data"), "AGENT_RPC_FAILED")
+
+    def test_source_path_default_and_agent(self):
+        self.assertEqual(g.BrowserBatchRPC("sid").source_path, "/app")
+        self.assertEqual(
+            g.BrowserBatchRPC("sid", source_path="/agent").source_path, "/agent")
+        self.assertEqual(
+            g.BrowserBatchRPC("sid", source_path="agent").source_path, "/agent")
+
+    def test_rpc_body_uses_source_path(self):
+        import asyncio
+        rpc = g.BrowserBatchRPC("sid", source_path="/agent")
+        rpc.at, rpc.bl = "tok", "bl1"
+        captured = {}
+        class _Resp:
+            status_code = 200
+            text = '[[["wrb.fr","GS7W1","[[]]",null,null,null,"generic"]]]'
+        class _Session:
+            async def post(self, url, data=None, headers=None):
+                captured.update(data=data, headers=headers)
+                return _Resp()
+        rpc.session = _Session()
+        asyncio.run(rpc.rpc("GS7W1", [], retries=0))
+        self.assertIn("source-path=%2Fagent", captured["data"])
+        self.assertEqual(captured["headers"]["Referer"],
+                         "https://gemini.google.com/agent")
+
+    def test_empty_payloads_fail_not_success(self):
+        import asyncio
+        orig = g.BrowserBatchRPC
+        class _FakeRPC:
+            def __init__(self, *a, **k): pass
+            async def init(self): return self
+            async def rpc(self, rpcid, payload, retries=0):
+                return "garbage-no-payload"
+            async def close(self): pass
+        g.BrowserBatchRPC = _FakeRPC
+        try:
+            with self.assertRaises(RuntimeError) as cm:
+                asyncio.run(g._agent_web_read("sid", "ts", "list", None, 5))
+            self.assertIn("GS7W1", str(cm.exception))
+        finally:
+            g.BrowserBatchRPC = orig
+
+    def test_pointer_shape_source(self):
+        src = inspect.getsource(g.GeminiCLI.run)
+        for token in ('"agent_web": True', '"AGENT_SEND_UNVERIFIED"',
+                      '"AGENT_MUTATION_UNVERIFIED"', '"payload_proven"'):
+            self.assertIn(token, src)
+
+
+
+class TestPositionalPromptRegressions(unittest.TestCase):
+    """Deep test 2026-12-22: single-word positional prompts were eaten as
+    Gem ids; missing upload files surfaced as AUTH_EXPIRED."""
+
+    def _run(self, cli, *args):
+        import subprocess, tempfile
+        env = dict(os.environ, HOME=tempfile.mkdtemp())
+        env.pop("GEMINI_SID", None); env.pop("GEMINI_TS", None)
+        r = subprocess.run([sys.executable, str(ROOT / cli), *args],
+                           capture_output=True, text=True, timeout=30,
+                           env=env, stdin=subprocess.DEVNULL)
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def test_gem_flag_single_word_prompt(self):
+        out = self._run("gemini.py", "-g", "abc123def456", "hello")
+        self.assertEqual(out["err"], "AUTH_EXPIRED")   # prompt parsed, no auth
+
+    def test_standalone_deep_research_topic(self):
+        for cli in ("gemini.py", "gem-cli.py"):
+            out = self._run(cli, "--deep-research", "topic")
+            self.assertEqual(out["err"], "AUTH_EXPIRED", cli)
+
+    def test_missing_file_before_auth(self):
+        out = self._run("gemini.py", "-f", "/tmp/nope-xyz.pdf", "-p", "sum")
+        self.assertEqual(out["err"], "FILE_NOT_FOUND")
+
+    def test_gem_cli_noargs_stdout_is_pure_json(self):
+        import subprocess, tempfile
+        env = dict(os.environ, HOME=tempfile.mkdtemp())
+        r = subprocess.run([sys.executable, str(ROOT / "gem-cli.py")],
+                           capture_output=True, text=True, timeout=30,
+                           env=env, stdin=subprocess.DEVNULL)
+        self.assertEqual(json.loads(r.stdout)["err"], "NO_URL")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -40,15 +40,40 @@ while giving instructions:
 cat data.json | gemini.py -p "Analyze this JSON data." -o report.md --json
 ```
 
-## Gemini Agent (Android app, headless via adb)
+## Gemini Agent (web `/agent` reads + Android app via adb)
+
+Web Agent went live 2026-12-22 (sidebar "Agent" NEW → `gemini.google.com/agent`,
+a thread, not a dashboard; no Recent-chats entry / task card for trivial
+replies; `@` = connectors+styles; onboarding forces Gmail/Calendar/Drive
+connect). Read RPCs (batchexecute, source-path `/agent`, pointer JSON with
+`agent_web:true`):
+
+```bash
+gemini-cli --agent-list            # ListRemyGoals GS7W1 (payload proven)
+gemini-cli --agent-get <id>        # GetRemyGoal mXV10b (payload unverified)
+gemini-cli --agent-search "q"      # SearchRemyGoals cf1Ioc (unverified)
+gemini-cli --agent-schedules       # ListRemySchedules Ey90Ac (unverified)
+gemini-cli --agent-tasks           # GetAllTasks XPSWpd (unverified)
+gemini-cli --agent-vega-tasks      # ListVegaTasks kSgaZb (unverified)
+gemini-cli --agent-skills          # ListManagedSkills cCSu7 (unverified)
+gemini-cli --agent-connectors      # ListCustomMcpServers SFvMZb (unverified)
+gemini-cli --agent-web "prompt"    # AGENT_SEND_UNVERIFIED — send payload not
+                                   # decoded; use --agent (adb) or web UI
+gemini-cli --agent-pause <id>      # AGENT_MUTATION_UNVERIFIED (also -resume/-confirm)
+```
+
+Unverified read payloads fail clean naming the rpcid; empty payloads are a
+failed read, not an empty list. HTTP 401 classifies `AUTH_EXPIRED`.
+
+### Android app, headless via adb
 
 ```bash
 gemini-cli --agent "reply exactly OK"            # -> {"ok":true,...,"agent":true}
 gemini-cli --agent --agent-fresh -o out.md "..."  # force-stop apps first
 ```
 
-- Android-only surface (Gemini App -> AGSA "Gemini Spark"/Agent, gRPC `RobinService`).
-  Web `Chat | Task` mode uses the same backend (see docs/agent-backend.md).
+- App surface (Gemini App -> AGSA "Gemini Spark"/Agent, gRPC `RobinService`);
+  web `/agent` + `Chat | Task` mode use the same backend (docs/agent-backend.md).
 - Drives the phone: sidebar entry (Agent/Spark) -> type prompt -> send -> poll
   `uiautomator dump` until reply text stabilises (2 equal dumps).
 - Needs adb + enabled debugging; device from `--agent-device` / `ANDROID_SERIAL`
