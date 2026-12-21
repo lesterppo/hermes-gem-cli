@@ -2681,7 +2681,10 @@ Output: compact JSON pointer on stdout, full response on disk.""")
         # never answers should fail fast with a clear message, not burn the
         # full timeout across retries.
         direct_chat = not gem_id
-        if (gem_unresolved or direct_chat) and not args.deep_research and not media_kind and actual_timeout > 60:
+        # Cap only the DEFAULT timeout: an explicit -t is the user saying
+        # "wait longer" (live 2026-12-22: -t 180 was silently capped to 60,
+        # so --resume/-m pro/--brief timed out on slow-but-answering server).
+        if (gem_unresolved or direct_chat) and not args.deep_research and not media_kind and actual_timeout == 120:
             actual_timeout = 60
             if gem_unresolved:
                 self.log("Gem id not found in your library (shared Gem?): probing with a 60s cap — raise with -t")
