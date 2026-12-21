@@ -50,8 +50,8 @@ connect). Read RPCs (batchexecute, source-path `/agent`, pointer JSON with
 
 ```bash
 gemini-cli --agent-list            # ListRemyGoals GS7W1 (payload proven)
-gemini-cli --agent-get <id>        # GetRemyGoal mXV10b (payload unverified)
-gemini-cli --agent-search "q"      # SearchRemyGoals cf1Ioc (unverified)
+gemini-cli --agent-get <id>        # GetRemyGoal mXV10b (payload [id] proven)
+gemini-cli --agent-search "q"      # SearchRemyGoals cf1Ioc ([term] proven)
 gemini-cli --agent-schedules       # ListRemySchedules Ey90Ac (unverified)
 gemini-cli --agent-tasks           # GetAllTasks XPSWpd (unverified)
 gemini-cli --agent-vega-tasks      # ListVegaTasks kSgaZb (unverified)

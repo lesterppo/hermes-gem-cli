@@ -903,3 +903,57 @@ class TestCookiesFile(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TestCyc236haLiveFixes(unittest.TestCase):
+    """Live cyc236ha 2026-12-22: real Remy rows, get/search payloads proven,
+    media poll deadline, DR pointer cid."""
+
+    def test_get_search_payloads_proven(self):
+        self.assertTrue(g._agent_rpc_spec("get", "c_x")[3])
+        self.assertTrue(g._agent_rpc_spec("search", "System")[3])
+
+    def test_items_real_remy_row_shape(self):
+        # Synthetic row modelled on live shape; invented values.
+        row = ["c_0123456789abcdef", "Invented Task", 3, None, "gemini_app",
+               None, "Did an invented thing.", None, None,
+               "2026-12-16T10:57:50.702082547Z", None, None, None,
+               "c_0123456789abcdef", "", "Did an invented thing.", None,
+               [1, 2], None, False, [3, 4]]
+        items = g._agent_items([[[row], ""]])
+        self.assertEqual(items, [{
+            "id": "c_0123456789abcdef", "title": "Invented Task", "state": 3,
+            "channel": "gemini_app", "summary": "Did an invented thing.",
+            "updated": "2026-12-16T10:57:50.702082547Z"}])
+
+    def test_media_poll_deadline_terminates(self):
+        import asyncio
+        class _Turn:
+            role = "model"; text = "_923"
+            class model_output: videos = []; media = []
+        class _Hist: turns = [_Turn()]
+        class _Chat:
+            cid = "c_fake"
+            async def send_message(self, *a, **k): return None
+        class _Client:
+            def start_chat(self): return _Chat()
+            async def read_chat(self, cid, limit=2): return _Hist()
+        with self.assertRaises(g.MediaStopped) as cm:
+            asyncio.run(g._generate_media(_Client(), "ball", "video",
+                                          timeout=5.5))
+        self.assertEqual(cm.exception.kind, "timeout")
+        self.assertEqual(cm.exception.cid, "c_fake")
+        self.assertIn("MEDIA_TIMEOUT", str(cm.exception))
+
+    def test_pointer_carries_cid(self):
+        import io, tempfile
+        from contextlib import redirect_stdout
+        cli = g.GeminiCLI()
+        with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as f:
+            f.write("x"); path = f.name
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            cli.pointer(g.Path(path), deep_research=True, cid="c_abc123")
+        p = json.loads(buf.getvalue())
+        self.assertEqual(p["cid"], "c_abc123")
+        self.assertTrue(p["dr"])

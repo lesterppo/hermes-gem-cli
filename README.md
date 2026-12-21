@@ -87,7 +87,7 @@ Functions:
 | Agent (web `/agent`) | `--agent-list/-get/-search/-tasks/-skills/-connectors` (reads); `--agent-web` send UNVERIFIED | live 2026-12-22, see below |
 | Personal Intelligence (Labs), Skills, Avatar, Developer Mode | — | settings; web-only |
 | Add from Drive / Google Photos | — | web-only (CLI: local `-f` / `-i` upload only) |
-| Gems | Gem chat + `--create-gem` / `--delete-gem` / `--list-gems` | works |
+| Gems | Gem chat + `--delete-gem` / `--list-gems` | works; `--create-gem` BROKEN by Gems→Skills migration (live cyc236es+cyc236ha 2026-12-22, error names migration; create in web Customize > Skills) |
 | Temporary chat | `--temporary` | works |
 | Chat history | `--list-chats` | fails `LIST_CHATS_FAILED` when Gemini Activity is off (live: ppoppo205, error 1041 "Turn on Gemini Activity to use this feature"); turn Activity on in Gemini settings and it lists; `--read-chat <cid>` / `--fetch-latest <cid>` work regardless |
 | Dictate | — | N/A for a CLI |
@@ -324,8 +324,8 @@ Daily brief.
 
 ```bash
 gemini-cli --agent-list                 # ListRemyGoals GS7W1 (payload proven)
-gemini-cli --agent-get <goal-id>        # GetRemyGoal (payload unverified)
-gemini-cli --agent-search "calendar"    # SearchRemyGoals (unverified)
+gemini-cli --agent-get <goal-id>        # GetRemyGoal (payload [id] proven live cyc236ha)
+gemini-cli --agent-search "calendar"    # SearchRemyGoals ([term] proven live)
 gemini-cli --agent-schedules            # ListRemySchedules (unverified)
 gemini-cli --agent-tasks                # GetAllTasks (unverified)
 gemini-cli --agent-vega-tasks           # ListVegaTasks (unverified)
@@ -337,17 +337,19 @@ gemini-cli --agent-pause <id>           # AGENT_MUTATION_UNVERIFIED
 
 Reads go through browser-shaped batchexecute with source-path `/agent`;
 stdout is pointer JSON (`agent_web:true, action, rpc, n, payload_proven`),
-full payload + extracted items in the output file. Only `ListRemyGoals`'
-payload (`[]`) is proven; other read payloads are minimal evidenced shapes —
+full payload + extracted items in the output file. `ListRemyGoals` (`[]`), `GetRemyGoal` (`[id]`) and `SearchRemyGoals`
+(`[term]`) payloads are proven live (cyc236ha 2026-12-22: list n=21 real
+goals with channel/summary/updated extracted, get n=1, search n=9); other
+read payloads are minimal evidenced shapes —
 a wrong shape fails clean (`AGENT_RPC_FAILED`/`AUTH_EXPIRED` naming the
 rpcid), never silently. The **send** payload (CreateTask `Jba3ib` /
 StreamGenerate task flag) and pause/resume/confirm payloads were never
 decoded (gzipped traffic), so those flags fail with explicit
 `*_UNVERIFIED` errors instead of guessing payloads that could act on real
 tasks — send via `--agent` (adb) or the web UI, read back with `--agent-list`.
-Live status 2026-12-22 from the VM: read RPCs reach the server in ~5s and
-fail `AUTH_EXPIRED` HTTP 401 with the stale Dec-9 cookie cache — transport
-proven, needs a fresh signed-in cookie jar to go GREEN.
+Live status 2026-12-22: with a fresh jar (`--cookies-file`) reads are GREEN
+(cyc236es n=0 structured empties; cyc236ha list n=21 real goals). Stale
+jars fail `AUTH_EXPIRED` HTTP 401; jars rotate stale after ~1h heavy use.
 
 `gemini.py` has an adb headless driver for the app surface: it opens the sidebar
 entry (`Agent` or `Spark`), types the prompt, sends, then polls `uiautomator

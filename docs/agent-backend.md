@@ -155,11 +155,12 @@ No root/tokens needed: drive the UI over adb (`uiautomator dump` + `input tap/te
   `/channels` Email with Gemini on.
 - CLI: `gemini.py --agent-list/-get/-search/-schedules/-tasks/-vega-tasks/
   -skills/-connectors` read via BrowserBatchRPC source-path `/agent`
-  (only ListRemyGoals payload proven; others unverified, clean errors).
+  (list/get/search payloads proven live cyc236ha n=21/1/9; others unverified, clean errors).
   `--agent-web` send + `--agent-pause/-resume/-confirm` fail
   `*_UNVERIFIED` — payloads not decoded, no guessing on real tasks.
-  VM live 2026-12-22: reads reach server ~5s, HTTP 401 `AUTH_EXPIRED`
-  (stale Dec-9 cookies) — transport proven, fresh jar needed for GREEN.
+  Live 2026-12-22 with fresh jars: GREEN (cyc236ha list n=21 real Remy
+  goals, all state 3, channel/summary/updated parsed; get/search proven).
+  Stale jar = HTTP 401 `AUTH_EXPIRED`; rotation after ~1h heavy use.
 
 ## Limitations observed
 

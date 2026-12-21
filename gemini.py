@@ -999,8 +999,8 @@ def _rpc_error_message(rpc_text: str) -> str | None:
 AGENT_WEB_RPCS = {
     # action: (rpcid, method, payload-builder, payload-proven?)
     "list":       ("GS7W1", "ListRemyGoals",       lambda a: [], True),
-    "get":        ("mXV10b", "GetRemyGoal",        lambda a: [a], False),
-    "search":     ("cf1Ioc", "SearchRemyGoals",    lambda a: [a], False),
+    "get":        ("mXV10b", "GetRemyGoal",        lambda a: [a], True),
+    "search":     ("cf1Ioc", "SearchRemyGoals",    lambda a: [a], True),
     "schedules":  ("Ey90Ac", "ListRemySchedules",  lambda a: [], False),
     "tasks":      ("XPSWpd", "GetAllTasks",        lambda a: [], False),
     "vega-tasks": ("kSgaZb", "ListVegaTasks",      lambda a: [], False),
@@ -1028,11 +1028,13 @@ def _agent_items(payloads: list) -> list:
     always written to the output file, so nothing is lost if this misses.
     """
     items, seen = [], set()
-    def add(id_, title, state):
+    def add(id_, title, state, extra=None):
         key = (str(id_), str(title))
         if id_ and key not in seen:
             seen.add(key)
-            items.append({"id": id_, "title": title or "", "state": state})
+            item = {"id": id_, "title": title or "", "state": state}
+            if extra: item.update(extra)
+            items.append(item)
     def walk(node, depth=0):
         if depth > 8:
             return
@@ -1047,8 +1049,18 @@ def _agent_items(payloads: list) -> list:
             if (len(node) >= 2 and isinstance(node[0], str) and node[0]
                     and isinstance(node[1], str) and node[1]
                     and not node[0].startswith(("http://", "https://"))):
+                extra = None
+                # Real Remy goal row (live cyc236ha 2026-12-22, 21 goals):
+                # [cid, title, state, None, channel, None, summary, None,
+                #  None, updated_iso, ...] — surface the useful fields.
+                if len(node) >= 10 and isinstance(node[0], str) and node[0].startswith("c_"):
+                    extra = {}
+                    if isinstance(node[4], str) and node[4]: extra["channel"] = node[4]
+                    if isinstance(node[6], str) and node[6]: extra["summary"] = node[6]
+                    if isinstance(node[9], str) and node[9]: extra["updated"] = node[9]
                 add(node[0], node[1],
-                    node[2] if len(node) > 2 and isinstance(node[2], (str, int)) else None)
+                    node[2] if len(node) > 2 and isinstance(node[2], (str, int)) else None,
+                    extra)
             for v in node:
                 walk(v, depth + 1)
     for pb in payloads:
@@ -1226,9 +1238,10 @@ class MediaStopped(RuntimeError):
     afterwards with --read-chat (live 2026-11-14: a video turn stalled
     with only a "_923" fragment and no cid was printed, so the turn
     could not be re-read)."""
-    def __init__(self, msg, cid=None):
+    def __init__(self, msg, cid=None, kind=None):
         super().__init__(msg)
         self.cid = cid
+        self.kind = kind  # "timeout" when the poll deadline expires
 
 async def _poll_media(client, cid, kind, timeout, interval=8.0):
     """Poll read_chat until the finished media appears on a model turn.
@@ -1266,7 +1279,7 @@ async def _poll_media(client, cid, kind, timeout, interval=8.0):
                 last_text = newest_text
             else:
                 stop_repeats = 0
-        await asyncio.sleep(interval)
+        await asyncio.sleep(min(interval, max(0.0, deadline - time.monotonic())))
     return None, last_text
 
 async def _generate_media(client, prompt, kind, aspect=_ASPECT_LANDSCAPE, timeout=600.0):
@@ -1279,6 +1292,7 @@ async def _generate_media(client, prompt, kind, aspect=_ASPECT_LANDSCAPE, timeou
     instead of media; RuntimeError when no conversation could be opened.
     """
     _install_media_proxy()
+    _t0 = time.monotonic()
     chat = client.start_chat()
     await asyncio.wait_for(
         chat.send_message("I want to create media. Reply with just: READY"),
@@ -1301,9 +1315,19 @@ async def _generate_media(client, prompt, kind, aspect=_ASPECT_LANDSCAPE, timeou
     finally:
         _media_ctx.reset(tok)
         _media_aspect.reset(atok)
-    media, text = await _poll_media(client, cid, kind, timeout=timeout)
+    # Overall deadline: prime+send already burned part of the budget, so
+    # the poll gets only what is left — otherwise a stalled video turn
+    # outlives the caller's timeout with no verdict (live 2026-12-22:
+    # 700s harness cap killed it before the internal 600s poll ended).
+    remaining = max(5.0, timeout - (time.monotonic() - _t0))
+    media, text = await _poll_media(client, cid, kind, timeout=remaining)
     if media is None:
-        raise MediaStopped(text or "Gemini ended the turn without media.", cid=cid)
+        if text and _looks_like_quota(text):
+            raise MediaStopped(text, cid=cid)
+        raise MediaStopped(
+            f"MEDIA_TIMEOUT: no {kind} landed within {timeout:.0f}s "
+            f"(last turn text: {text[:120]!r}); re-read with --read-chat {cid}",
+            cid=cid, kind="timeout")
     return media, cid, text
 
 # ── Conversation state ───────────────────────────────────────
@@ -1657,7 +1681,7 @@ class GeminiCLI:
     def pointer(self, out_path: Path, conv_state: dict | None = None,
                 images: list | None = None, videos: list | None = None, media: list | None = None,
                 code_blocks: int = 0, thoughts: bool = False,
-                model_label: str = "", gem_name: str = "", deep_research: bool = False, temporary: bool = False):
+                model_label: str = "", gem_name: str = "", deep_research: bool = False, temporary: bool = False, cid: str | None = None):
         p = {"ok": True, "f": self._short(out_path), "s": out_path.stat().st_size}
         if code_blocks: p["b"] = code_blocks
         if images: p["imgs"] = len(images)
@@ -1671,6 +1695,10 @@ class GeminiCLI:
         if conv_state:
             p["c"] = conv_state.get("cid")
             p["t"] = conv_state.get("turns")
+        # Always surface the chat id when known: --deep-research-status and
+        # --read-chat need it, and the DR pointer previously carried none
+        # (live 2026-12-22, status leg BLOCKED for lack of an id to poll).
+        if cid: p["cid"] = cid
         print(json.dumps(p))
 
     @staticmethod
@@ -2202,7 +2230,13 @@ Output: compact JSON pointer on stdout, full response on disk.""")
                 print(json.dumps({"ok": True, "action": "create-gem",
                                   "id": gem_id_out, "name": args.create_gem_name}))
             except Exception as e:
-                fail("GEM_CREATE_FAILED", str(e))
+                fail("GEM_CREATE_FAILED",
+                     f"{e} | Gems migrated to Skills (2026-12): the library "
+                     f"create path and oMH3Zd no longer return a gem id on "
+                     f"migrated accounts (live cyc236es+cyc236ha 2026-12-22, "
+                     f"verified not created). Create in web Customize > "
+                     f"Skills; list existing via --list-gems / --agent-skills.",
+                     {"retry": False})
             return
 
         # ── Standalone: --edit-gem ──
@@ -2705,7 +2739,8 @@ Output: compact JSON pointer on stdout, full response on disk.""")
             except MediaStopped as ms:
                 _extra = {"retry": False}
                 if getattr(ms, "cid", None): _extra["cid"] = ms.cid
-                fail("MEDIA_QUOTA" if _looks_like_quota(str(ms)) else "MEDIA_FAILED",
+                fail("MEDIA_TIMEOUT" if getattr(ms, "kind", None) == "timeout"
+                     else "MEDIA_QUOTA" if _looks_like_quota(str(ms)) else "MEDIA_FAILED",
                      str(ms), _extra)
             except asyncio.TimeoutError:
                 fail("TIMEOUT", f"Media generation timed out after {actual_timeout}s.",
@@ -3147,7 +3182,8 @@ Output: compact JSON pointer on stdout, full response on disk.""")
 
             self.pointer(out_path, conv_state if args.conversation and not args.temporary else None,
                          images_out, videos_out, media_out, len(code_blocks), has_thoughts,
-                         model_label, gem_name, args.deep_research, args.temporary)
+                         model_label, gem_name, args.deep_research, args.temporary,
+                         cid=new_meta[0] if new_meta else None)
             return
 
 # ── Entry point ──────────────────────────────────────────────
