@@ -765,5 +765,141 @@ class TestPositionalPromptRegressions(unittest.TestCase):
         self.assertEqual(json.loads(r.stdout)["err"], "NO_URL")
 
 
+class TestCookiesFile(unittest.TestCase):
+    """Full-jar import (--cookies-file / GEMINI_COOKIES_FILE), synthetic jars."""
+
+    def setUp(self):
+        import tempfile
+        self.dir = tempfile.mkdtemp()
+        self._flag = g._COOKIES_FILE[0]
+        self._env = os.environ.pop("GEMINI_COOKIES_FILE", None)
+        self._sid = os.environ.pop("GEMINI_SID", None)
+        g._COOKIES_FILE[0] = None
+        g._COOKIES_JAR_CACHE.clear()
+
+    def tearDown(self):
+        g._COOKIES_FILE[0] = self._flag
+        g._COOKIES_JAR_CACHE.clear()
+        for k, v in (("GEMINI_COOKIES_FILE", self._env), ("GEMINI_SID", self._sid)):
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def _write(self, name, text):
+        p = Path(self.dir) / name
+        p.write_text(text)
+        return str(p)
+
+    def test_header_format(self):
+        jar = g._parse_cookies_text(
+            "__Secure-1PSID=AAA; __Secure-1PSIDTS=BBB; SAPISID=CCC; SID=DDD")
+        self.assertEqual(jar["__Secure-1PSID"], "AAA")
+        self.assertEqual(jar["SAPISID"], "CCC")
+        jar2 = g._parse_cookies_text("Cookie: __Secure-1PSID=AAA; X=Y=Z")
+        self.assertEqual(jar2["X"], "Y=Z")
+
+    def test_netscape_format(self):
+        text = ("# Netscape HTTP Cookie File\n"
+                ".google.com\tTRUE\t/\tTRUE\t1893456000\t__Secure-1PSID\tAAA\n"
+                "#HttpOnly_.google.com\tTRUE\t/\tTRUE\t1893456000\t__Secure-1PSIDTS\tBBB\n"
+                ".example.com\tTRUE\t/\tTRUE\t1893456000\tOTHER\tZZZ\n")
+        jar = g._parse_cookies_text(text)
+        self.assertEqual(jar, {"__Secure-1PSID": "AAA", "__Secure-1PSIDTS": "BBB"})
+
+    def test_json_dict_and_list(self):
+        self.assertEqual(g._parse_cookies_text('{"__Secure-1PSID": "AAA", "SID": "S"}')
+                         ["__Secure-1PSID"], "AAA")
+        jar = g._parse_cookies_text(json.dumps([
+            {"name": "__Secure-1PSID", "value": "AAA", "domain": ".google.com"},
+            {"name": "X", "value": "1", "domain": ".example.com"},
+            {"name": "bad"}]))
+        self.assertEqual(jar, {"__Secure-1PSID": "AAA"})
+
+    def test_mangled_underscore_repaired(self):
+        # Real export seen 2026-12-22: _Secure-1PSID (one underscore eaten).
+        jar = g._parse_cookies_text("_Secure-1PSID=AAA; __Secure-1PSIDTS=BBB")
+        self.assertEqual(jar["__Secure-1PSID"], "AAA")
+        self.assertNotIn("_Secure-1PSID", jar)
+
+    def test_missing_1psid_rejected(self):
+        p = self._write("bad.txt", "SID=only; SAPISID=x")
+        with self.assertRaises(ValueError):
+            g._load_cookies_file(p)
+        with self.assertRaises(ValueError):
+            g._load_cookies_file(str(Path(self.dir) / "nope.txt"))
+
+    def test_resolve_precedence_env_then_file_then_cache(self):
+        p = self._write("jar.txt", "__Secure-1PSID=FILE; __Secure-1PSIDTS=FTS; SID=S")
+        os.environ["GEMINI_COOKIES_FILE"] = p
+        self.assertEqual(g.resolve_auth(), ("FILE", "FTS"))
+        self.assertEqual(g._LAST_AUTH_SRC, "cookies-file")
+        os.environ["GEMINI_SID"] = "ENV"
+        self.assertEqual(g.resolve_auth()[0], "ENV")   # explicit env wins
+        del os.environ["GEMINI_SID"]
+        # flag wins over env file
+        p2 = self._write("jar2.txt", "__Secure-1PSID=FLAG; __Secure-1PSIDTS=GTS")
+        g._COOKIES_FILE[0] = p2
+        self.assertEqual(g.resolve_auth(), ("FLAG", "GTS"))
+
+    def test_jar_for_mismatch_rejected(self):
+        p = self._write("jar.txt", "__Secure-1PSID=FILE; SID=S; SAPISID=P")
+        os.environ["GEMINI_COOKIES_FILE"] = p
+        src, jar = g._cookie_jar_for("FILE")
+        self.assertEqual(src, "cookies-file")
+        self.assertEqual(jar["SAPISID"], "P")
+        # Different session resolved: file jar must not be mixed in.
+        orig = g._browser_cookie_jars
+        g._browser_cookie_jars = lambda preferred=None: []
+        try:
+            src, jar = g._cookie_jar_for("OTHER")
+        finally:
+            g._browser_cookie_jars = orig
+        self.assertNotEqual(src, "cookies-file")
+        self.assertEqual(jar, {})
+
+    def test_candidates_include_file_after_env(self):
+        p = self._write("jar.txt", "__Secure-1PSID=FILE; __Secure-1PSIDTS=FTS")
+        os.environ["GEMINI_COOKIES_FILE"] = p
+        orig = (g._load_auth_cache, g._local_browser_candidates, g._cdp_cookies)
+        g._load_auth_cache = lambda: ("CACHE", "CTS")
+        g._local_browser_candidates = lambda preferred=None: []
+        g._cdp_cookies = lambda: (None, None)
+        try:
+            srcs = [s for s, _, _ in g._auth_candidates()]
+        finally:
+            g._load_auth_cache, g._local_browser_candidates, g._cdp_cookies = orig
+        self.assertEqual(srcs, ["cookies-file", "cache"])
+
+    def test_make_client_seeds_full_jar_only_on_match(self):
+        p = self._write("jar.txt", "__Secure-1PSID=FILE; __Secure-1PSIDTS=FTS; SAPISID=P")
+        os.environ["GEMINI_COOKIES_FILE"] = p
+
+        class FakeCookies:
+            def __init__(self): self.sets = {}
+            def set(self, k, v, domain=None, secure=None): self.sets[k] = v
+
+        class FakeClient:
+            def __init__(self, secure_1psid=None, secure_1psidts=None):
+                self._cookies = FakeCookies()
+
+        orig = g.GeminiClient
+        g.GeminiClient = FakeClient
+        try:
+            c = g._make_client("FILE", "FTS")
+            self.assertEqual(c._cookies.sets.get("SAPISID"), "P")
+            c2 = g._make_client("OTHER", "X")
+            self.assertEqual(c2._cookies.sets, {})
+        finally:
+            g.GeminiClient = orig
+
+    @unittest.skipIf(CLI is None, "gem-cli.py needs gemini-webapi")
+    def test_gem_cli_parity(self):
+        p = self._write("jar.txt", "__Secure-1PSID=FILE; __Secure-1PSIDTS=FTS")
+        os.environ["GEMINI_COOKIES_FILE"] = p
+        CLI._COOKIES_JAR_CACHE.clear()
+        self.assertEqual(CLI.resolve_auth(), ("FILE", "FTS"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

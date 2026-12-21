@@ -170,3 +170,13 @@ No root/tokens needed: drive the UI over adb (`uiautomator dump` + `input tap/te
 - Web task send was exercised through the UI; raw batchexecute payload shapes for the
   task-send path were not decoded (requests are gzipped). Read RPCs (`ListRemyGoals`)
   work directly.
+
+## Cookies-file import (2026-12-22)
+
+`--cookies-file FILE` / `GEMINI_COOKIES_FILE` imports a full `.google.com`
+jar exported by another agent/machine (Cookie header, Netscape, or JSON).
+`resolve_auth` returns its pair ahead of cache/browser (after explicit
+`GEMINI_SID` env); `BrowserBatchRPC` sends the whole jar when its 1PSID
+matches the resolved sid and refuses it on mismatch (never mix sessions).
+Without this, an exported session was unusable: the pair alone fails every
+SNlM0e-gated read. The jar is a credential — mode 600, never log/commit it.

@@ -373,7 +373,7 @@ gemini-cli --agent --agent-device 192.168.0.x:PORT -p "prompt" --agent-timeout 3
   response on disk
 - **AI-agent-native**: structured JSON output, clear error codes, subprocess-safe
 - **URL-first**: paste any shared Gem URL, ID extracted automatically
-- **5-tier auth**: env vars → cached file → browser scan → retry → login fallback
+- **Auth**: env pair → `--cookies-file`/`GEMINI_COOKIES_FILE` full jar import (header/Netscape/JSON; credential, mode 600, .google.com only, 1PSIDTS rotates) → cached file → browser scan → retry → login fallback
 
 ## Output Format
 

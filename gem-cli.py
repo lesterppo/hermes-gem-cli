@@ -325,6 +325,131 @@ def _browser_login(preferred: str | None = None) -> tuple[str | None, str | None
             print(f"[gem-cli] Still waiting... ({(i+1)*3}s)", file=sys.stderr)
     return None, None
 
+# ── Cookies-file import (full jar exported by another agent/machine) ──
+# A lone 1PSID/1PSIDTS pair is chat-valid but read-invalid: SNlM0e-gated
+# calls need the full .google.com jar. --cookies-file / GEMINI_COOKIES_FILE
+# imports that jar. It is a credential: keep the file mode 600, export only
+# .google.com cookies, expect 1PSIDTS to rotate. Values are never logged.
+_COOKIES_FILE = [None]          # set from --cookies-file; flag wins over env
+_COOKIES_JAR_CACHE: dict = {}   # path -> jar (per process)
+
+
+def _cookies_file_path() -> str | None:
+    return _COOKIES_FILE[0] or os.getenv("GEMINI_COOKIES_FILE") or None
+
+
+def _normalize_jar(jar: dict) -> dict:
+    """Repair export-mangled names: some exporters drop one leading
+    underscore (__Secure-1PSID -> _Secure-1PSID). Canonical name wins."""
+    out = dict(jar)
+    for name, value in list(jar.items()):
+        if name.startswith(("_Secure-", "_Host-")):
+            canon = "_" + name
+            out.setdefault(canon, value)
+            del out[name]
+    return out
+
+def _parse_cookies_text(text: str) -> dict:
+    """Parse a cookie jar in any of: JSON dict, JSON list of {name,value},
+    Netscape cookies.txt, or a Cookie header line. Returns {name: value}.
+    Defensive: malformed entries are skipped, never echoed."""
+    text = (text or "").strip()
+    if not text:
+        return {}
+    # JSON forms
+    if text[0] in "[{":
+        try:
+            data = json.loads(text)
+        except Exception:
+            data = None
+        if isinstance(data, dict):
+            out = {}
+            for k, v in data.items():
+                if isinstance(v, str) and v:
+                    out[str(k)] = v
+                elif isinstance(v, dict) and isinstance(v.get("value"), str):
+                    out[str(k)] = v["value"]
+            if out:
+                return _normalize_jar(out)
+        elif isinstance(data, list):
+            out = {}
+            for item in data:
+                if not isinstance(item, dict):
+                    continue
+                name, value = item.get("name"), item.get("value")
+                domain = str(item.get("domain") or "")
+                if domain and "google.com" not in domain:
+                    continue
+                if isinstance(name, str) and isinstance(value, str) and value:
+                    out[name] = value
+            if out:
+                return _normalize_jar(out)
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    # Netscape cookies.txt: domain flag path secure expiry name value (tabs)
+    netscape = {}
+    for ln in lines:
+        if ln.startswith("#") and not ln.startswith("#HttpOnly_"):
+            continue
+        parts = ln.replace("#HttpOnly_", "", 1).split("\t")
+        if len(parts) >= 7 and "google.com" in parts[0]:
+            name, value = parts[5].strip(), parts[6].strip()
+            if name and value:
+                netscape[name] = value
+    if netscape:
+        return _normalize_jar(netscape)
+    # Cookie header line(s): name=value; name=value
+    out = {}
+    for ln in lines:
+        if ln.lower().startswith("cookie:"):
+            ln = ln[7:].strip()
+        for chunk in ln.split(";"):
+            if "=" not in chunk:
+                continue
+            name, value = chunk.split("=", 1)
+            name, value = name.strip(), value.strip().strip('"')
+            if name and value and " " not in name:
+                out[name] = value
+    return _normalize_jar(out)
+
+
+def _load_cookies_file(path: str | None = None) -> dict:
+    """Full jar from the cookies file, or {} when none is configured.
+    Raises ValueError (no values in message) when a configured file is
+    unreadable or lacks __Secure-1PSID."""
+    path = path or _cookies_file_path()
+    if not path:
+        return {}
+    if path in _COOKIES_JAR_CACHE:
+        return _COOKIES_JAR_CACHE[path]
+    try:
+        text = Path(path).expanduser().read_text(errors="replace")
+    except Exception as e:
+        raise ValueError(f"cookies file unreadable: {path} ({type(e).__name__})")
+    jar = _parse_cookies_text(text)
+    if not jar.get("__Secure-1PSID"):
+        raise ValueError(f"cookies file has no __Secure-1PSID: {path}")
+    _COOKIES_JAR_CACHE[path] = jar
+    return jar
+
+
+def _make_client(sid, ts):
+    """GeminiClient seeded with the FULL cookies-file jar when it belongs
+    to sid. Pair-only lib init hangs in _init_rpc on a read-invalid
+    session (live 2026-12-22: >100s vs 4.3s seeded); the jar is the fix."""
+    client = GeminiClient(secure_1psid=sid, secure_1psidts=ts)
+    try:
+        jar = _load_cookies_file()
+    except Exception:
+        jar = {}
+    if jar and jar.get("__Secure-1PSID") == sid:
+        for k, v in jar.items():
+            try:
+                client._cookies.set(k, v, domain=".google.com", secure=True)
+            except Exception:
+                pass
+    return client
+
+
 def resolve_auth(preferred_browser: str | None = None,
                  allow_login: bool = False) -> tuple[str, str | None]:
     """
@@ -341,6 +466,18 @@ def resolve_auth(preferred_browser: str | None = None,
     ts = os.getenv("GEMINI_TS")
     if sid:
         return sid, ts
+
+    # Tier 1.5: explicit cookies file (full jar; authoritative, ahead of
+    # cache/browser). Pair goes to the lib; BrowserBatchRPC-equivalent
+    # paths in gemini.py use the full jar.
+    if _cookies_file_path():
+        try:
+            jar = _load_cookies_file()
+        except ValueError as e:
+            print(json.dumps({"ok": False, "err": "COOKIES_FILE_INVALID",
+                              "msg": str(e), "retry": False}))
+            sys.exit(1)
+        return jar["__Secure-1PSID"], jar.get("__Secure-1PSIDTS")
 
     # Tier 2: cache file
     sid, ts = _load_auth_cache()
@@ -879,6 +1016,9 @@ Output: compact JSON pointer on stdout, full response on disk.""")
         parser.add_argument("--browser", type=str,
                             choices=["chrome", "firefox", "edge", "safari"],
                             help="Preferred browser for cookies")
+        parser.add_argument("--cookies-file", type=str, dest="cookies_file", metavar="FILE",
+                            help="Import full .google.com cookie jar (header/Netscape/JSON); "
+                                 "or set GEMINI_COOKIES_FILE. Credential — keep mode 600")
         parser.add_argument("--init", action="store_true",
                             help="Extract & cache auth tokens from browser, then exit")
         parser.add_argument("--login", action="store_true",
@@ -912,6 +1052,8 @@ Output: compact JSON pointer on stdout, full response on disk.""")
         parser.add_argument("--timeout-soft", type=int, dest="timeout_soft", metavar="SEC",
                             help="Warn at N seconds but keep waiting (for slow Pro calls)")
         args = parser.parse_intermixed_args()
+        if getattr(args, "cookies_file", None):
+            _COOKIES_FILE[0] = args.cookies_file   # flag wins over env
 
         self.raw_mode = args.raw_mode or args.quiet
 
@@ -971,7 +1113,7 @@ Output: compact JSON pointer on stdout, full response on disk.""")
                 preferred_browser=args.browser or os.getenv("GEMINI_BROWSER"),
                 allow_login=False)
             try:
-                client = GeminiClient(secure_1psid=sid, secure_1psidts=ts)
+                client = _make_client(sid, ts)
                 await client.init()
                 gem = await client.create_gem(
                     name=args.create_gem_name,
@@ -990,7 +1132,7 @@ Output: compact JSON pointer on stdout, full response on disk.""")
                 preferred_browser=args.browser or os.getenv("GEMINI_BROWSER"),
                 allow_login=False)
             try:
-                client = GeminiClient(secure_1psid=sid, secure_1psidts=ts)
+                client = _make_client(sid, ts)
                 await client.init()
                 await client.delete_gem(args.delete_gem_id)
                 print(json.dumps({"ok": True, "action": "delete-gem",
@@ -1049,7 +1191,7 @@ Output: compact JSON pointer on stdout, full response on disk.""")
                 preferred_browser=args.browser or os.getenv("GEMINI_BROWSER"),
                 allow_login=False)
             try:
-                client = GeminiClient(secure_1psid=sid, secure_1psidts=ts)
+                client = _make_client(sid, ts)
                 await client.init()
                 await client.fetch_gems()
                 g = client.gems.get(target_id)
@@ -1124,7 +1266,7 @@ Output: compact JSON pointer on stdout, full response on disk.""")
 
         # ── Init client ──
         try:
-            self.client = GeminiClient(secure_1psid=sid, secure_1psidts=ts)
+            self.client = _make_client(sid, ts)
             await self.client.init()
         except Exception as e:
             fail("INIT_FAILED", str(e))
@@ -1414,7 +1556,7 @@ Output: compact JSON pointer on stdout, full response on disk.""")
                         preferred_browser=args.browser or os.getenv("GEMINI_BROWSER"))
                     if new_sid:
                         sid, ts = new_sid, new_ts
-                        self.client = GeminiClient(secure_1psid=sid, secure_1psidts=ts)
+                        self.client = _make_client(sid, ts)
                         await self.client.init()
                         continue
                 

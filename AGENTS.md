@@ -101,6 +101,12 @@ First time:
 # Option A: env vars (CI/remote)
 export GEMINI_SID="..." GEMINI_TS="..."
 
+# Option A2: full cookie jar exported from another machine/agent
+# (Cookie header line, Netscape cookies.txt, or JSON dict/list).
+# Needed for SNlM0e-gated reads: a lone pair is chat-valid, read-invalid.
+# The jar is a credential: mode 600, .google.com only, 1PSIDTS rotates.
+export GEMINI_COOKIES_FILE=/path/to/cookies.txt   # or --cookies-file FILE
+
 # Option B: browser cache (local)
 gem-cli --init     # extracts cookies from Firefox/Chrome
 gem-cli --login    # opens browser for interactive sign-in
@@ -108,10 +114,12 @@ gem-cli --login    # opens browser for interactive sign-in
 
 Auth is resolved in this priority order:
 1. `GEMINI_SID` + `GEMINI_TS` env vars (CI/remote)
-2. `~/.gemini-cli/auth.json` cached file
-3. Browser cookie scan (Firefox → Chrome → Edge → Safari)
-4. Auto-retry with cookie re-scan (3 attempts)
-5. `--login` browser flow
+2. `--cookies-file` / `GEMINI_COOKIES_FILE` full jar (authoritative;
+   BrowserBatchRPC uses the whole jar, never mixed with another session)
+3. `~/.gemini-cli/auth.json` cached file
+4. Browser cookie scan (Firefox → Chrome → Edge → Safari)
+5. Auto-retry with cookie re-scan (3 attempts)
+6. `--login` browser flow
 
 ## New flags (Aug 2026)
 
