@@ -990,22 +990,25 @@ def _rpc_error_message(rpc_text: str) -> str | None:
 # is proven from live traffic; the other read payloads are the minimal
 # evidenced shapes ([id] / [query] / []) and are UNVERIFIED — they are
 # read-only, so a wrong shape surfaces as a clean AGENT_RPC_FAILED naming
-# the rpcid + server message, never a silent guess. The send path
-# (CreateTask Jba3ib / StreamGenerate RxAFq task flag) and the mutating
-# pause/resume/confirm payloads were never decoded (gzipped traffic), so
-# --agent-web / --agent-pause / --agent-resume / --agent-confirm fail with
-# explicit *_UNVERIFIED errors instead of inventing payloads that could
-# act on real tasks. Use --agent (adb, phone) or the web UI to send.
+# the rpcid + server message, never a silent guess.
+# Bundle discovery 2026-12-22 (BardChatUi JS, 249 BardFrontendService
+# methods): schedules/tasks/skills requests are empty messages ([]),
+# connectors is [100, pageToken, true, false]; pause/resume/confirm
+# requests are [taskId]. Agent SEND is StreamGenerate (RxAFq) with
+# userSelectedFeatureMode=40 at inner[49] (field 50) — live-proven on
+# cyc236ha: exact reply + new Remy goal (n 21->22, channel gemini_app).
+# featureMode 26 is NOT agent (plain chat, no goal). CreateTask Jba3ib
+# is scheduled-task creation, not the Agent send path.
 AGENT_WEB_RPCS = {
     # action: (rpcid, method, payload-builder, payload-proven?)
     "list":       ("GS7W1", "ListRemyGoals",       lambda a: [], True),
     "get":        ("mXV10b", "GetRemyGoal",        lambda a: [a], True),
     "search":     ("cf1Ioc", "SearchRemyGoals",    lambda a: [a], True),
-    "schedules":  ("Ey90Ac", "ListRemySchedules",  lambda a: [], False),
-    "tasks":      ("XPSWpd", "GetAllTasks",        lambda a: [], False),
+    "schedules":  ("Ey90Ac", "ListRemySchedules",  lambda a: [], True),
+    "tasks":      ("XPSWpd", "GetAllTasks",        lambda a: [], True),
     "vega-tasks": ("kSgaZb", "ListVegaTasks",      lambda a: [], False),
-    "skills":     ("cCSu7", "ListManagedSkills",   lambda a: [], False),
-    "connectors": ("SFvMZb", "ListCustomMcpServers", lambda a: [], False),
+    "skills":     ("cCSu7", "ListManagedSkills",   lambda a: [], True),
+    "connectors": ("SFvMZb", "ListCustomMcpServers", lambda a: [100, None, True, False], True),
 }
 AGENT_WEB_MUTATIONS = {
     "pause":   ("DH63Df", "PauseTask"),
@@ -1095,6 +1098,102 @@ async def _agent_web_read(sid, ts, action: str, arg: str | None, timeout: int) -
     return {"action": action, "rpc": rpcid, "method": method,
             "payload_proven": proven, "items": _agent_items(payloads),
             "payloads": payloads}
+
+# ── Skills (Gems migrated to Skills, Dec 2026) ───────────────────
+# Bundle-evidenced rpcids, live-verified create->get->delete cycle on
+# cyc236ha 2026-12-22: CreateManagedSkill JnAqpb [name, description]
+# (name: lowercase/non-Latin letters, numbers, hyphens, <=64 chars —
+# server error 1134 otherwise) returns [[skill]]; skill row is
+# [uuid, name, description, "", enabled, version_path, [[[SKILL.md,
+# content, mime]]], content, download_url, [ts], ...].
+# GetManagedSkill pvBRnd [uuid], DeleteManagedSkill SL49ud [uuid],
+# ListManagedSkills cCSu7 [] (empty request; note propagation lag —
+# a just-created skill may take seconds to appear, and a just-deleted
+# one may briefly still list), ListRecommendedSkills z11P6b [].
+SKILL_RPCS = {
+    "create": ("JnAqpb", "CreateManagedSkill"),
+    "list": ("cCSu7", "ListManagedSkills"),
+    "get": ("pvBRnd", "GetManagedSkill"),
+    "delete": ("SL49ud", "DeleteManagedSkill"),
+    "recommended": ("z11P6b", "ListRecommendedSkills"),
+}
+
+def _skill_slug(name: str) -> str:
+    slug = re.sub(r"[^a-z0-9\u0080-\uffff]+", "-", (name or "").lower()).strip("-")
+    return slug[:64].strip("-")
+
+def _skill_items(payloads: list) -> list:
+    items = []
+    def walk(node):
+        if isinstance(node, list):
+            if (len(node) >= 5 and isinstance(node[0], str) and node[0]
+                    and isinstance(node[1], str) and node[1]
+                    and isinstance(node[4], bool)):
+                items.append({"id": node[0], "name": node[1],
+                              "description": node[2] if isinstance(node[2], str) else "",
+                              "enabled": node[4]})
+                return
+            for x in node: walk(x)
+    for pb in payloads: walk(pb)
+    # de-dupe by id, keep first
+    seen, out = set(), []
+    for i in items:
+        if i["id"] not in seen:
+            seen.add(i["id"]); out.append(i)
+    return out
+
+async def _skill_rpc(sid, ts, action: str, payload, timeout: int) -> dict:
+    rpcid, method = SKILL_RPCS[action]
+    rpc = BrowserBatchRPC(sid, ts, source_path="/app")
+    try:
+        await asyncio.wait_for(rpc.init(), timeout=timeout)
+        text = await asyncio.wait_for(rpc.rpc(rpcid, payload, retries=0), timeout=timeout)
+    except asyncio.TimeoutError:
+        raise RuntimeError(f"TIMEOUT: {method} ({rpcid}) exceeded {timeout}s")
+    finally:
+        await rpc.close()
+    payloads = _extract_rpc_payloads(text, rpcid)
+    if not payloads:
+        msg = _rpc_error_message(text)
+        raise RuntimeError(msg or f"{method} ({rpcid}) returned no data")
+    return {"action": action, "rpc": rpcid, "method": method,
+            "items": _skill_items(payloads), "payloads": payloads}
+
+def _download_headers(sid, ts) -> dict:
+    """Full-jar cookie header + browser UA for media downloads.
+    Pair-only urllib got HTTP 403 on generated-image URLs (live
+    2026-12-22 leg C); the full jar + UA is the browser shape."""
+    try:
+        jar = _load_cookies_file()
+    except Exception:
+        jar = {}
+    if jar and jar.get("__Secure-1PSID") == sid:
+        cookie = "; ".join(f"{k}={v}" for k, v in jar.items())
+    else:
+        cookie = f"__Secure-1PSID={sid}; __Secure-1PSIDTS={ts}"
+    return {"Cookie": cookie, "User-Agent": _BROWSER_UA,
+            "Referer": "https://gemini.google.com/app"}
+
+async def _agent_mutation(sid, ts, name: str, task_id: str, timeout: int) -> dict:
+    rpcid, method = AGENT_WEB_MUTATIONS[name]
+    rpc = BrowserBatchRPC(sid, ts, source_path="/agent")
+    try:
+        await asyncio.wait_for(rpc.init(), timeout=timeout)
+        text = await asyncio.wait_for(rpc.rpc(rpcid, [task_id], retries=0), timeout=timeout)
+    except asyncio.TimeoutError:
+        raise RuntimeError(f"TIMEOUT: {method} ({rpcid}) exceeded {timeout}s")
+    finally:
+        await rpc.close()
+    payloads = _extract_rpc_payloads(text, rpcid)
+    if not payloads:
+        msg = _rpc_error_message(text)
+        # Live 2026-12-22: goal cid (c_...) as id -> error [13]; the id
+        # must be a task id (from GetAllTasks / task card), not a goal cid.
+        raise RuntimeError(msg or f"{method} ({rpcid}) returned no data "
+                           f"(server error 13 if id is a goal cid — "
+                           f"pass a task id, not c_... goal id)")
+    return {"action": name, "rpc": rpcid, "method": method,
+            "items": _agent_items(payloads), "payloads": payloads}
 
 
 # ── Cookie helpers ───────────────────────────────────────────────
@@ -1190,6 +1289,8 @@ _ASPECT_LANDSCAPE = 16
 _ASPECT_PORTRAIT = 17
 
 _media_ctx = contextvars.ContextVar("gemini_media_mode", default=None)   # "video" | "music" | None
+_feature_ctx = contextvars.ContextVar("gemini_feature_mode", default=None)  # 40 = Agent/Task
+AGENT_FEATURE_MODE = 40
 _media_aspect = contextvars.ContextVar("gemini_media_aspect", default=_ASPECT_LANDSCAPE)
 
 def _is_generate_payload(obj) -> bool:
@@ -1205,6 +1306,10 @@ class _MediaJsonProxy:
     def __getattr__(self, name): return getattr(self._real, name)
     def dumps(self, obj, *args, **kwargs):
         mode = _media_ctx.get()
+        fmode = _feature_ctx.get()
+        if fmode is not None and _is_generate_payload(obj):
+            while len(obj) < 50: obj.append(None)
+            obj[49] = fmode
         if mode and _is_generate_payload(obj):
             mc = obj[0]
             while len(mc) < 10: mc.append(None)
@@ -1281,6 +1386,19 @@ async def _poll_media(client, cid, kind, timeout, interval=8.0):
                 stop_repeats = 0
         await asyncio.sleep(min(interval, max(0.0, deadline - time.monotonic())))
     return None, last_text
+
+async def _agent_web_send(client, prompt: str, timeout: float = 300.0):
+    """Send one prompt to web Agent: StreamGenerate with
+    userSelectedFeatureMode=40 (inner[49]). Live-proven cyc236ha
+    2026-12-22 (exact reply, Remy goal created). Returns (text, cid)."""
+    _install_media_proxy()
+    chat = client.start_chat()
+    token = _feature_ctx.set(AGENT_FEATURE_MODE)
+    try:
+        resp = await asyncio.wait_for(chat.send_message(prompt), timeout=timeout)
+    finally:
+        _feature_ctx.reset(token)
+    return (resp.text or ""), chat.cid
 
 async def _generate_media(client, prompt, kind, aspect=_ASPECT_LANDSCAPE, timeout=600.0):
     """Full media pipeline. Returns (media_obj, cid, text).
@@ -1767,7 +1885,7 @@ class GeminiCLI:
   gemini --agent-tasks                                 # web Agent tasks (GetAllTasks)
   gemini --agent-skills                                # Agent skills (Gems migrated)
   gemini --agent-connectors                            # custom MCP connectors
-  gemini --agent-web "run a task"                      # send: UNVERIFIED, fails clean
+  gemini --agent-web "run a task"                      # send to web Agent (featureMode 40)
 
 Output: compact JSON pointer on stdout, full response on disk.""")
         
@@ -1851,39 +1969,50 @@ Output: compact JSON pointer on stdout, full response on disk.""")
                        dest="agent_timeout", help="Agent reply timeout (default 300)")
         p.add_argument("--agent-fresh", action="store_true", dest="agent_fresh",
                        help="Force-stop Gemini/Google app before driving --agent")
-        # Web Agent (/agent, live 2026-12-22): read RPCs via batchexecute.
-        # Send + pause/resume/confirm payloads are unverified — clean errors.
+        # Web Agent (/agent, live 2026-12-22): send = StreamGenerate
+        # featureMode 40; reads/mutations via batchexecute (bundle-evidenced).
         p.add_argument("--agent-web", dest="agent_web_prompt", metavar="PROMPT",
-                       help="Send a task to web Agent (send payload UNVERIFIED: fails AGENT_SEND_UNVERIFIED)")
+                       help="Send a task to web Agent (featureMode 40; creates a Remy goal)")
         p.add_argument("--agent-list", action="store_true", dest="agent_list",
                        help="List web Agent goals (ListRemyGoals GS7W1)")
         p.add_argument("--agent-get", dest="agent_get_id", metavar="ID",
-                       help="Get one web Agent goal (GetRemyGoal mXV10b, payload unverified)")
+                       help="Get one web Agent goal (GetRemyGoal mXV10b)")
         p.add_argument("--agent-search", dest="agent_search_query", metavar="QUERY",
-                       help="Search web Agent goals (SearchRemyGoals cf1Ioc, payload unverified)")
+                       help="Search web Agent goals (SearchRemyGoals cf1Ioc)")
         p.add_argument("--agent-schedules", action="store_true", dest="agent_schedules",
-                       help="List web Agent schedules (ListRemySchedules Ey90Ac, payload unverified)")
+                       help="List web Agent schedules (ListRemySchedules Ey90Ac)")
         p.add_argument("--agent-tasks", action="store_true", dest="agent_tasks",
-                       help="List web Agent tasks (GetAllTasks XPSWpd, payload unverified)")
+                       help="List web Agent tasks (GetAllTasks XPSWpd)")
         p.add_argument("--agent-vega-tasks", action="store_true", dest="agent_vega_tasks",
                        help="List Vega tasks (ListVegaTasks kSgaZb, payload unverified)")
         p.add_argument("--agent-skills", action="store_true", dest="agent_skills",
-                       help="List Agent skills (ListManagedSkills cCSu7, payload unverified)")
+                       help="List Agent skills (ListManagedSkills cCSu7)")
         p.add_argument("--agent-connectors", action="store_true", dest="agent_connectors",
-                       help="List custom MCP connectors (ListCustomMcpServers SFvMZb, payload unverified)")
+                       help="List custom MCP connectors (ListCustomMcpServers SFvMZb)")
         p.add_argument("--agent-pause", dest="agent_pause_id", metavar="ID",
-                       help="Pause an Agent task (payload UNVERIFIED: fails AGENT_MUTATION_UNVERIFIED)")
+                       help="Pause an Agent task by task id (PauseTask DH63Df [id])")
         p.add_argument("--agent-resume", dest="agent_resume_id", metavar="ID",
-                       help="Resume an Agent task (payload UNVERIFIED: fails AGENT_MUTATION_UNVERIFIED)")
+                       help="Resume an Agent task by task id (ResumeTask uFEB7 [id])")
         p.add_argument("--agent-confirm", dest="agent_confirm_id", metavar="ID",
-                       help="Confirm an Agent task (payload UNVERIFIED: fails AGENT_MUTATION_UNVERIFIED)")
+                       help="Confirm an Agent task by task id (ConfirmTask ttdQDb [id])")
+        # Skills (Gems migrated to Skills): CRUD via managed-skill RPCs.
+        p.add_argument("--create-skill", dest="create_skill_name", metavar="NAME",
+                       help="Create a Skill (name slugified; instructions via -p/-S/stdin)")
+        p.add_argument("--list-skills", action="store_true", dest="list_skills",
+                       help="List managed Skills (ListManagedSkills cCSu7)")
+        p.add_argument("--get-skill", dest="get_skill_id", metavar="ID",
+                       help="Get one Skill by id (GetManagedSkill pvBRnd)")
+        p.add_argument("--delete-skill", dest="delete_skill_id", metavar="ID",
+                       help="Delete a Skill by id (DeleteManagedSkill SL49ud)")
+        p.add_argument("--recommended-skills", action="store_true", dest="recommended_skills",
+                       help="List recommended Skills (ListRecommendedSkills z11P6b)")
         p.add_argument("--show-thoughts", action="store_true", help="Include thinking traces in output")
         # Additional fetchers
         p.add_argument("--fetch-latest", dest="fetch_latest_id", metavar="CID", help="Fetch latest turn for chat CID")
         p.add_argument("--deep-research-status", dest="deep_research_status_id", metavar="ID", help="Get deep research status by research ID")
         p.add_argument("--extract-canvas", metavar="FILE", help="Save Canvas/HTML artifact to FILE")
         # Timing
-        p.add_argument("-t", "--timeout", type=int, default=120, help="Max seconds (default 120)")
+        p.add_argument("-t", "--timeout", type=int, default=None, help="Max seconds (default 120)")
         p.add_argument("--no-retry", action="store_true", help="Disable auto-retry")
         p.add_argument("--extract-code", type=int, dest="extract_code", metavar="N",
                        help="Save Nth code block to file")
@@ -1895,6 +2024,9 @@ Output: compact JSON pointer on stdout, full response on disk.""")
         p.add_argument("-g", "--gem", dest="gem_id", help="Gem ID for direct chat (no URL needed)")
         
         args = p.parse_intermixed_args()
+        args.timeout_explicit = args.timeout is not None
+        if args.timeout is None:
+            args.timeout = 120
         self.raw_mode = args.raw_mode or args.quiet
         _RAW_STDERR[0] = self.raw_mode
         if getattr(args, "cookies_file", None):
@@ -1949,30 +2081,52 @@ Output: compact JSON pointer on stdout, full response on disk.""")
         elif args.agent_connectors: _agent_read = ("connectors", None)
         if _agent_read or args.agent_web_prompt is not None or \
                 args.agent_pause_id or args.agent_resume_id or args.agent_confirm_id:
+            sid, ts = resolve_auth(preferred_browser=args.browser or os.getenv("GEMINI_BROWSER"))
+            _t0 = time.time()
             if args.agent_web_prompt is not None:
                 prompt = (args.agent_web_prompt or " ".join(args.prompt or [])).strip()
                 if not prompt:
                     fail("NO_PROMPT", "No prompt for --agent-web.")
-                fail("AGENT_SEND_UNVERIFIED",
-                     "Web Agent send payload is not decoded (CreateTask Jba3ib / "
-                     "StreamGenerate RxAFq task flag; traffic gzipped). Refusing to "
-                     "guess a payload that could create real tasks. Send via "
-                     "--agent (adb phone driver) or https://gemini.google.com/agent; "
-                     "read back with --agent-list.",
-                     {"rpc": "Jba3ib", "retry": False})
+                if args.brief:
+                    prompt = "Be concise. " + prompt
+                try:
+                    client = _make_client(sid, ts)
+                    await asyncio.wait_for(client.init(), timeout=90)
+                    text, cid = await _agent_web_send(
+                        client, prompt, timeout=max(30, args.agent_timeout))
+                except Exception as e:
+                    fail(_agent_error_kind(str(e)), str(e)[:300],
+                         {"agent_web": True, "retry": False})
+                ext = ".json" if args.json_out else ".md"
+                out_path = Path(args.output) if args.output else Path(
+                    f"/tmp/gemini-agent-web-{datetime.now().strftime('%Y%m%d-%H%M%S')}{ext}")
+                if args.json_out:
+                    out_path.write_text(json.dumps(
+                        {"ok": True, "text": text, "agent_web": True, "c": cid},
+                        ensure_ascii=False, indent=2), encoding="utf-8")
+                else:
+                    out_path.write_text(text, encoding="utf-8")
+                print(json.dumps({"ok": True, "f": self._short(out_path),
+                                  "s": out_path.stat().st_size, "agent_web": True,
+                                  "c": cid, "t": round(time.time() - _t0, 1)}))
+                return
             for _name, _id in (("pause", args.agent_pause_id),
                                ("resume", args.agent_resume_id),
                                ("confirm", args.agent_confirm_id)):
                 if _id:
-                    _rpcid, _method = AGENT_WEB_MUTATIONS[_name]
-                    fail("AGENT_MUTATION_UNVERIFIED",
-                         f"{_method} ({_rpcid}) payload shape is not evidenced; "
-                         f"refusing to guess a payload that could act on task {_id}. "
-                         "Use the web Agent UI or the phone app.",
-                         {"rpc": _rpcid, "retry": False})
+                    try:
+                        res = await _agent_mutation(sid, ts, _name, _id,
+                                                    timeout=max(5, args.timeout))
+                    except Exception as e:
+                        _rpcid, _method = AGENT_WEB_MUTATIONS[_name]
+                        fail(_agent_error_kind(str(e)), str(e)[:300],
+                             {"rpc": _rpcid, "method": _method, "retry": False})
+                    print(json.dumps({"ok": True, "agent_web": True,
+                                      "action": _name, "rpc": res["rpc"],
+                                      "id": _id, "n": len(res["items"]),
+                                      "t": round(time.time() - _t0, 1)}))
+                    return
             _action, _arg = _agent_read
-            sid, ts = resolve_auth(preferred_browser=args.browser or os.getenv("GEMINI_BROWSER"))
-            _t0 = time.time()
             try:
                 res = await _agent_web_read(sid, ts, _action, _arg,
                                             timeout=max(5, args.timeout))
@@ -1996,6 +2150,54 @@ Output: compact JSON pointer on stdout, full response on disk.""")
                               "n": len(res["items"]),
                               "payload_proven": res["payload_proven"],
                               "t": round(time.time() - _t0, 1)}))
+            return
+
+        # ── Standalone: Skills CRUD ──
+        _skill_action = None; _skill_payload = None
+        if args.create_skill_name:
+            _desc = (args.prompt_flag or args.edit_sys_instr
+                     or " ".join(args.prompt or [])).strip()
+            if not _desc and not sys.stdin.isatty():
+                _desc = _read_stdin_if_piped().strip()
+            if not _desc:
+                fail("NO_PROMPT", "Provide skill description/instructions via -p, -S, stdin, or positional args.")
+            _slug = _skill_slug(args.create_skill_name)
+            if not _slug:
+                fail("SKILL_NAME_INVALID", "Skill name must slugify to lowercase letters/numbers/hyphens.")
+            _skill_action, _skill_payload = "create", [_slug, _desc]
+        elif args.list_skills:
+            _skill_action, _skill_payload = "list", []
+        elif args.get_skill_id:
+            _skill_action, _skill_payload = "get", [args.get_skill_id]
+        elif args.delete_skill_id:
+            _skill_action, _skill_payload = "delete", [args.delete_skill_id]
+        elif args.recommended_skills:
+            _skill_action, _skill_payload = "recommended", []
+        if _skill_action:
+            sid, ts = resolve_auth(preferred_browser=args.browser or os.getenv("GEMINI_BROWSER"))
+            _t0 = time.time()
+            try:
+                res = await _skill_rpc(sid, ts, _skill_action, _skill_payload,
+                                       timeout=max(5, args.timeout))
+            except Exception as e:
+                _rpcid, _method = SKILL_RPCS[_skill_action]
+                fail(_agent_error_kind(str(e)), str(e)[:300],
+                     {"rpc": _rpcid, "method": _method, "retry": False})
+            out_path = Path(args.output) if args.output else Path(
+                f"/tmp/gemini-skill-{_skill_action}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.json")
+            out_path.write_text(json.dumps(
+                {"ok": True, "skill": True, "action": _skill_action,
+                 "rpc": res["rpc"], "method": res["method"],
+                 "items": res["items"], "payloads": res["payloads"]},
+                ensure_ascii=False, indent=2), encoding="utf-8")
+            _ptr = {"ok": True, "f": self._short(out_path),
+                    "s": out_path.stat().st_size, "skill": True,
+                    "action": _skill_action, "rpc": res["rpc"],
+                    "n": len(res["items"]), "t": round(time.time() - _t0, 1)}
+            if res["items"]:
+                _ptr["id"] = res["items"][0]["id"]
+                _ptr["name"] = res["items"][0]["name"]
+            print(json.dumps(_ptr))
             return
 
         # ── Standalone: --init ──
@@ -2205,6 +2407,22 @@ Output: compact JSON pointer on stdout, full response on disk.""")
             sid, ts = resolve_auth(preferred_browser=args.browser or os.getenv("GEMINI_BROWSER"))
             gem_id_out = None
             try:
+                # Gems migrated to Skills: create a Skill (live-proven path).
+                _slug = _skill_slug(args.create_gem_name)
+                if _slug:
+                    try:
+                        _res = await _skill_rpc(sid, ts, "create",
+                                                [_slug, sys_prompt],
+                                                timeout=max(5, args.timeout))
+                        if _res["items"]:
+                            print(json.dumps({"ok": True, "action": "create-gem",
+                                              "via": "create-skill",
+                                              "id": _res["items"][0]["id"],
+                                              "name": _res["items"][0]["name"]}))
+                            return
+                    except Exception as _skill_err:
+                        self.log(f"create-skill route failed ({_skill_err}); "
+                                 "falling through to legacy gem paths")
                 try:
                     client = _make_client(sid, ts)
                     await client.init()
@@ -2697,14 +2915,14 @@ Output: compact JSON pointer on stdout, full response on disk.""")
 
         # ── Deep research timeout ──
         actual_timeout = args.timeout
-        if args.deep_research and args.timeout == 120:
+        if args.deep_research and not args.timeout_explicit:
             actual_timeout = 600
             self.log(f"Deep research: timeout auto-extended to {actual_timeout}s")
         # Video renders take minutes; music a couple of minutes.
-        if media_kind == "video" and args.timeout == 120:
+        if media_kind == "video" and not args.timeout_explicit:
             actual_timeout = 600
             self.log(f"Video generation: timeout auto-extended to {actual_timeout}s")
-        elif media_kind == "music" and args.timeout == 120:
+        elif media_kind == "music" and not args.timeout_explicit:
             actual_timeout = 300
             self.log(f"Music generation: timeout auto-extended to {actual_timeout}s")
 
@@ -2718,7 +2936,7 @@ Output: compact JSON pointer on stdout, full response on disk.""")
         # Cap only the DEFAULT timeout: an explicit -t is the user saying
         # "wait longer" (live 2026-12-22: -t 180 was silently capped to 60,
         # so --resume/-m pro/--brief timed out on slow-but-answering server).
-        if (gem_unresolved or direct_chat) and not args.deep_research and not media_kind and actual_timeout == 120:
+        if (gem_unresolved or direct_chat) and not args.deep_research and not media_kind and not getattr(args, "timeout_explicit", False):
             actual_timeout = 60
             if gem_unresolved:
                 self.log("Gem id not found in your library (shared Gem?): probing with a 60s cap — raise with -t")
@@ -2765,10 +2983,10 @@ Output: compact JSON pointer on stdout, full response on disk.""")
                 self.log(f"Library save failed ({save_err}); trying direct download")
             if not saved and url:
                 import urllib.request as _ur
-                cookie_str = f"__Secure-1PSID={sid}; __Secure-1PSIDTS={ts}"
+                dl_headers = _download_headers(sid, ts)
                 try:
                     fp = save_dir / f"gemini_{media_kind}_{datetime.now().strftime('%Y%m%d-%H%M%S')}.mp4"
-                    req = _ur.Request(url, headers={"Cookie": cookie_str})
+                    req = _ur.Request(url, headers=dl_headers)
                     with _ur.urlopen(req, timeout=120) as resp:
                         fp.write_bytes(resp.read())
                     saved = [str(fp)]
@@ -3014,10 +3232,12 @@ Output: compact JSON pointer on stdout, full response on disk.""")
 
             # Images / Videos / Media / Thoughts
             images_out, videos_out, media_out = [], [], []
+            _img_objs = []
             thoughts_text = None
             try:
                 for img in response.images:
                     images_out.append({"url": img.url, "alt": img.alt or ""})
+                    _img_objs.append(img)
             except Exception: pass
             try:
                 for v in response.videos:
@@ -3033,24 +3253,26 @@ Output: compact JSON pointer on stdout, full response on disk.""")
             # include thoughts for thinking models even if --show-thoughts not set (stored in json)
             has_thoughts = bool(thoughts_text)
 
-            # Save generated images to disk
-            if args.save_images and images_out:
-                import urllib.request as _ur
+            # Save generated images to disk. Use the library's save():
+            # lh3 preview URLs 403 on plain download (live 2026-12-22);
+            # GeneratedImage.save resolves the full-size URL via RPC
+            # through the authenticated client session.
+            if args.save_images and _img_objs:
                 sd = Path(args.save_images)
                 sd.mkdir(parents=True, exist_ok=True)
                 saved = []
-                cookie_str = f"__Secure-1PSID={sid}; __Secure-1PSIDTS={ts}"
-                for i, img in enumerate(images_out):
+                for i, img in enumerate(_img_objs):
                     try:
-                        fp = sd / f"gemini_img_{i}.png"
-                        req = _ur.Request(img["url"], headers={"Cookie": cookie_str})
-                        with _ur.urlopen(req, timeout=30) as resp:
-                            fp.write_bytes(resp.read())
+                        fp = await img.save(path=str(sd),
+                                            filename=f"gemini_img_{i}.png",
+                                            verbose=False)
                         saved.append(str(fp))
                     except Exception as dl_err:
                         self.log(f"Image {i} download failed: {dl_err}")
                 if saved:
                     self.log(f"Saved {len(saved)} image(s) to {sd}")
+                else:
+                    self.log("Image save failed for all images (URL in output file)")
 
             # Save generated videos to disk
             if args.save_videos:
@@ -3059,11 +3281,11 @@ Output: compact JSON pointer on stdout, full response on disk.""")
                     sd = Path(args.save_videos)
                     sd.mkdir(parents=True, exist_ok=True)
                     saved = []
-                    cookie_str = f"__Secure-1PSID={sid}; __Secure-1PSIDTS={ts}"
+                    dl_headers = _download_headers(sid, ts)
                     for i, v in enumerate(videos_out):
                         try:
                             fp = sd / f"gemini_video_{i}.mp4"
-                            req = _ur.Request(v["url"], headers={"Cookie": cookie_str})
+                            req = _ur.Request(v["url"], headers=dl_headers)
                             with _ur.urlopen(req, timeout=60) as resp:
                                 data = resp.read()
                                 # handle 206 polling placeholder (webapi GeneratedVideo retries)
@@ -3086,11 +3308,11 @@ Output: compact JSON pointer on stdout, full response on disk.""")
                     sd = Path(args.save_media)
                     sd.mkdir(parents=True, exist_ok=True)
                     saved = []
-                    cookie_str = f"__Secure-1PSID={sid}; __Secure-1PSIDTS={ts}"
+                    dl_headers = _download_headers(sid, ts)
                     for i, m in enumerate(media_out):
                         try:
                             fp = sd / f"gemini_media_{i}.mp4"
-                            req = _ur.Request(m["url"], headers={"Cookie": cookie_str})
+                            req = _ur.Request(m["url"], headers=dl_headers)
                             with _ur.urlopen(req, timeout=60) as resp:
                                 fp.write_bytes(resp.read())
                             saved.append(str(fp))

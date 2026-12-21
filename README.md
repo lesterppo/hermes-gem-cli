@@ -84,7 +84,7 @@ Functions:
 | Guided Learning | — | web-only, not exposed via WebAPI |
 | Notebooks | — | web-only |
 | Scheduled | `--agent-schedules` (read) | web `/scheduled`; Daily brief is gone from the sidebar (2026-12-22) |
-| Agent (web `/agent`) | `--agent-list/-get/-search/-tasks/-skills/-connectors` (reads); `--agent-web` send UNVERIFIED | live 2026-12-22, see below |
+| Agent (web `/agent`) | `--agent-web` send (featureMode 40), `--agent-list/-get/-search/-tasks/-skills/-connectors`, `--agent-pause/-resume/-confirm`; Skills CRUD `--create-skill/-list-skills/-get-skill/-delete-skill` | live 2026-12-22, see below |
 | Personal Intelligence (Labs), Skills, Avatar, Developer Mode | — | settings; web-only |
 | Add from Drive / Google Photos | — | web-only (CLI: local `-f` / `-i` upload only) |
 | Gems | Gem chat + `--delete-gem` / `--list-gems` | works; `--create-gem` BROKEN by Gems→Skills migration (live cyc236es+cyc236ha 2026-12-22, error names migration; create in web Customize > Skills) |
@@ -326,13 +326,16 @@ Daily brief.
 gemini-cli --agent-list                 # ListRemyGoals GS7W1 (payload proven)
 gemini-cli --agent-get <goal-id>        # GetRemyGoal (payload [id] proven live cyc236ha)
 gemini-cli --agent-search "calendar"    # SearchRemyGoals ([term] proven live)
-gemini-cli --agent-schedules            # ListRemySchedules (unverified)
-gemini-cli --agent-tasks                # GetAllTasks (unverified)
-gemini-cli --agent-vega-tasks           # ListVegaTasks (unverified)
-gemini-cli --agent-skills               # ListManagedSkills (unverified)
-gemini-cli --agent-connectors           # ListCustomMcpServers (unverified)
-gemini-cli --agent-web "run a task"     # send: AGENT_SEND_UNVERIFIED (see below)
-gemini-cli --agent-pause <id>           # AGENT_MUTATION_UNVERIFIED
+gemini-cli --agent-schedules            # ListRemySchedules Ey90Ac []
+gemini-cli --agent-tasks                # GetAllTasks XPSWpd []
+gemini-cli --agent-vega-tasks           # ListVegaTasks kSgaZb [] (shape unverified)
+gemini-cli --agent-skills               # ListManagedSkills cCSu7 []
+gemini-cli --agent-connectors           # ListCustomMcpServers SFvMZb [100,null,true,false]
+gemini-cli --agent-web "run a task"     # send: StreamGenerate featureMode 40
+gemini-cli --agent-pause <task-id>      # PauseTask DH63Df [id] (also -resume/-confirm)
+gemini-cli --create-skill my-skill -p "instructions"  # CreateManagedSkill JnAqpb
+gemini-cli --list-skills                # cCSu7 (propagation lag ~20s)
+gemini-cli --delete-skill <uuid>        # DeleteManagedSkill SL49ud
 ```
 
 Reads go through browser-shaped batchexecute with source-path `/agent`;
@@ -340,13 +343,19 @@ stdout is pointer JSON (`agent_web:true, action, rpc, n, payload_proven`),
 full payload + extracted items in the output file. `ListRemyGoals` (`[]`), `GetRemyGoal` (`[id]`) and `SearchRemyGoals`
 (`[term]`) payloads are proven live (cyc236ha 2026-12-22: list n=21 real
 goals with channel/summary/updated extracted, get n=1, search n=9); other
-read payloads are minimal evidenced shapes —
-a wrong shape fails clean (`AGENT_RPC_FAILED`/`AUTH_EXPIRED` naming the
-rpcid), never silently. The **send** payload (CreateTask `Jba3ib` /
-StreamGenerate task flag) and pause/resume/confirm payloads were never
-decoded (gzipped traffic), so those flags fail with explicit
-`*_UNVERIFIED` errors instead of guessing payloads that could act on real
-tasks — send via `--agent` (adb) or the web UI, read back with `--agent-list`.
+read payloads are bundle-evidenced shapes (BardChatUi JS method table,
+249 BardFrontendService methods, extracted 2026-12-22) — a wrong shape
+fails clean (`AGENT_RPC_FAILED`/`AUTH_EXPIRED` naming the rpcid), never
+silently. **Send decoded**: `--agent-web` is StreamGenerate with
+`userSelectedFeatureMode=40` at inner[49] (live cyc236ha: exact reply,
+Remy goal created n 21→23; mode 26 is plain chat, no goal). CreateTask
+`Jba3ib` is scheduled-task creation, not Agent send. Pause/resume/confirm
+are `[taskId]`. **Skills CRUD**: `--create-skill name -p instructions`
+(JnAqpb `[name, description]`, name slugified — server error 1134 for
+non-slug names), `--get-skill/--delete-skill <uuid>`, `--list-skills`,
+`--recommended-skills`; create→get→delete cycle live-verified, list has
+~20s propagation lag both ways. `--create-gem` now routes to skill
+creation (`via:create-skill`) since Gems migrated to Skills.
 Live status 2026-12-22: with a fresh jar (`--cookies-file`) reads are GREEN
 (cyc236es n=0 structured empties; cyc236ha list n=21 real goals). Stale
 jars fail `AUTH_EXPIRED` HTTP 401; jars rotate stale after ~1h heavy use.

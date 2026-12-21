@@ -52,18 +52,23 @@ connect). Read RPCs (batchexecute, source-path `/agent`, pointer JSON with
 gemini-cli --agent-list            # ListRemyGoals GS7W1 (payload proven)
 gemini-cli --agent-get <id>        # GetRemyGoal mXV10b (payload [id] proven)
 gemini-cli --agent-search "q"      # SearchRemyGoals cf1Ioc ([term] proven)
-gemini-cli --agent-schedules       # ListRemySchedules Ey90Ac (unverified)
-gemini-cli --agent-tasks           # GetAllTasks XPSWpd (unverified)
-gemini-cli --agent-vega-tasks      # ListVegaTasks kSgaZb (unverified)
-gemini-cli --agent-skills          # ListManagedSkills cCSu7 (unverified)
-gemini-cli --agent-connectors      # ListCustomMcpServers SFvMZb (unverified)
-gemini-cli --agent-web "prompt"    # AGENT_SEND_UNVERIFIED — send payload not
-                                   # decoded; use --agent (adb) or web UI
-gemini-cli --agent-pause <id>      # AGENT_MUTATION_UNVERIFIED (also -resume/-confirm)
+gemini-cli --agent-schedules       # ListRemySchedules Ey90Ac []
+gemini-cli --agent-tasks           # GetAllTasks XPSWpd []
+gemini-cli --agent-vega-tasks      # ListVegaTasks kSgaZb [] (shape unverified)
+gemini-cli --agent-skills          # ListManagedSkills cCSu7 []
+gemini-cli --agent-connectors      # ListCustomMcpServers SFvMZb [100,null,true,false]
+gemini-cli --agent-web "prompt"    # send: StreamGenerate featureMode 40
+                                   # (inner[49]=40; creates Remy goal)
+gemini-cli --agent-pause <id>      # PauseTask DH63Df [id] (also -resume/-confirm)
+gemini-cli --create-skill name -p "instructions"  # JnAqpb [slug, desc]
+gemini-cli --list-skills           # cCSu7 (~20s propagation lag)
+gemini-cli --get-skill <uuid>      # pvBRnd [uuid]
+gemini-cli --delete-skill <uuid>   # SL49ud [uuid]
 ```
 
-Unverified read payloads fail clean naming the rpcid; empty payloads are a
-failed read, not an empty list. HTTP 401 classifies `AUTH_EXPIRED`.
+Payloads are bundle-evidenced (249-method BardFrontendService table);
+empty payloads are a failed read, not an empty list. HTTP 401 classifies
+`AUTH_EXPIRED`. `--create-gem` routes to skill creation (`via:create-skill`).
 
 ### Android app, headless via adb
 

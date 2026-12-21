@@ -618,8 +618,8 @@ class TestMediaGeneration(unittest.TestCase):
 
 
 class TestAgentWeb(unittest.TestCase):
-    """Web Agent (/agent, live 2026-12-22): read RPCs via BrowserBatchRPC
-    source-path /agent; send + pause/resume/confirm payloads unverified."""
+    """Web Agent (/agent, live 2026-12-22): send = featureMode 40,
+    reads/mutations bundle-evidenced payloads."""
 
     def test_flags_present_in_source(self):
         src = inspect.getsource(g)
@@ -637,11 +637,14 @@ class TestAgentWeb(unittest.TestCase):
                          ("mXV10b", "GetRemyGoal", ["g1"]))
         self.assertEqual(g._agent_rpc_spec("search", "cal")[:3],
                          ("cf1Ioc", "SearchRemyGoals", ["cal"]))
-        for action, rpcid in (("schedules", "Ey90Ac"), ("tasks", "XPSWpd"),
-                              ("vega-tasks", "kSgaZb"), ("skills", "cCSu7"),
-                              ("connectors", "SFvMZb")):
-            rid, _m, payload, proven = g._agent_rpc_spec(action)
-            self.assertEqual((rid, payload, proven), (rpcid, [], False))
+        for action, rpcid, payload, proven in (
+                ("schedules", "Ey90Ac", [], True),
+                ("tasks", "XPSWpd", [], True),
+                ("vega-tasks", "kSgaZb", [], False),
+                ("skills", "cCSu7", [], True),
+                ("connectors", "SFvMZb", [100, None, True, False], True)):
+            rid, _m, pl, pv = g._agent_rpc_spec(action)
+            self.assertEqual((rid, pl, pv), (rpcid, payload, proven))
 
     def test_mutation_rpcids_named(self):
         self.assertEqual(g.AGENT_WEB_MUTATIONS["pause"], ("DH63Df", "PauseTask"))
@@ -724,10 +727,51 @@ class TestAgentWeb(unittest.TestCase):
 
     def test_pointer_shape_source(self):
         src = inspect.getsource(g.GeminiCLI.run)
-        for token in ('"agent_web": True', '"AGENT_SEND_UNVERIFIED"',
-                      '"AGENT_MUTATION_UNVERIFIED"', '"payload_proven"'):
+        for token in ('"agent_web": True', '"payload_proven"',
+                      "_agent_web_send", "_agent_mutation"):
             self.assertIn(token, src)
 
+
+
+class TestSkillsAndAgentSend(unittest.TestCase):
+    """Bundle discovery 2026-12-22: skill CRUD rpcids/payloads,
+    Agent send featureMode 40 at inner[49]."""
+
+    def test_skill_rpcids(self):
+        self.assertEqual(g.SKILL_RPCS["create"], ("JnAqpb", "CreateManagedSkill"))
+        self.assertEqual(g.SKILL_RPCS["delete"], ("SL49ud", "DeleteManagedSkill"))
+        self.assertEqual(g.SKILL_RPCS["get"], ("pvBRnd", "GetManagedSkill"))
+        self.assertEqual(g.SKILL_RPCS["list"], ("cCSu7", "ListManagedSkills"))
+
+    def test_skill_slug(self):
+        self.assertEqual(g._skill_slug("CLI Test 2026!"), "cli-test-2026")
+        self.assertEqual(g._skill_slug("MyGem"), "mygem")
+        self.assertEqual(g._skill_slug("!!!"), "")
+
+    def test_skill_items_parse(self):
+        payloads = [[[[ "uuid-1", "cli-test", "desc", "", True, "/v/1",
+                        [[["SKILL.md", "body", "text/markdown"]]]]]]]
+        items = g._skill_items(payloads)
+        self.assertEqual(items, [{"id": "uuid-1", "name": "cli-test",
+                                  "description": "desc", "enabled": True}])
+        self.assertEqual(g._skill_items([[[]]]), [])
+
+    def test_feature_mode_injection(self):
+        self.assertEqual(g.AGENT_FEATURE_MODE, 40)
+        proxy = g._MediaJsonProxy(__import__("json"))
+        payload = [[ "prompt" ]] + [None] * 68
+        token = g._feature_ctx.set(40)
+        try:
+            out = proxy.dumps(payload)
+        finally:
+            g._feature_ctx.reset(token)
+        self.assertEqual(json.loads(out)[49], 40)
+
+    def test_skill_flags_present(self):
+        src = inspect.getsource(g)
+        for flag in ("--create-skill", "--list-skills", "--get-skill",
+                     "--delete-skill", "--recommended-skills"):
+            self.assertIn('"%s"' % flag, src)
 
 
 class TestPositionalPromptRegressions(unittest.TestCase):

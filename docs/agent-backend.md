@@ -154,10 +154,10 @@ No root/tokens needed: drive the UI over adb (`uiautomator dump` + `input tap/te
   composer "Describe a task". `/browser-settings` Permissions Allow;
   `/channels` Email with Gemini on.
 - CLI: `gemini.py --agent-list/-get/-search/-schedules/-tasks/-vega-tasks/
-  -skills/-connectors` read via BrowserBatchRPC source-path `/agent`
-  (list/get/search payloads proven live cyc236ha n=21/1/9; others unverified, clean errors).
-  `--agent-web` send + `--agent-pause/-resume/-confirm` fail
-  `*_UNVERIFIED` — payloads not decoded, no guessing on real tasks.
+  -skills/-connectors` read via BrowserBatchRPC source-path `/agent`;
+  `--agent-web` sends (featureMode 40), `--agent-pause/-resume/-confirm`
+  mutate by task id; Skills CRUD `--create-skill/-list-skills/-get-skill/
+  -delete-skill/-recommended-skills`. See bundle-discovery section below.
   Live 2026-12-22 with fresh jars: GREEN (cyc236ha list n=21 real Remy
   goals, all state 3, channel/summary/updated parsed; get/search proven).
   Stale jar = HTTP 401 `AUTH_EXPIRED`; rotation after ~1h heavy use.
@@ -168,9 +168,8 @@ No root/tokens needed: drive the UI over adb (`uiautomator dump` + `input tap/te
   superseded 2026-12-22: Agent tab is in the web sidebar (above); it is a
   thread, and trivial replies surface no task card / Recent entry.
 - Device tools (phone location/schedules) are app-only.
-- Web task send was exercised through the UI; raw batchexecute payload shapes for the
-  task-send path were not decoded (requests are gzipped). Read RPCs (`ListRemyGoals`)
-  work directly.
+- ~~Web task send payload not decoded~~ — decoded 2026-12-22 from the
+  BardChatUi bundle (below).
 
 ## Cookies-file import (2026-12-22)
 
@@ -181,3 +180,42 @@ jar exported by another agent/machine (Cookie header, Netscape, or JSON).
 matches the resolved sid and refuses it on mismatch (never mix sessions).
 Without this, an exported session was unusable: the pair alone fails every
 SNlM0e-gated read. The jar is a credential — mode 600, never log/commit it.
+
+## Bundle RPC discovery (2026-12-22)
+
+Method: fetch `/app`+`/agent`+`/customize*` HTML with the cookie jar,
+download the BardChatUi JS bundles from gemini.gstatic.com (main chunk
+~5.9MB), extract the descriptor table
+`{rc:"<rpcid>",Ac:"/BardFrontendService.<Method>",Bc,wc:<resp>,Cc:<req>}`
+— **249 methods**. Payload shapes come from the service classes that
+build the request protos (field number = positional index+1).
+
+Evidenced rpcids (new): CreateManagedSkill `JnAqpb`, CreateOrUpdateSkill
+`SMuXte` (zip-upload path: [blobId, skillId, mode, enabled, resources…],
+not implemented), DeleteManagedSkill `SL49ud`, UpdateManagedSkill
+`rLQSxe`, GetManagedSkill `pvBRnd`, GetManagedSkillByDriveId `pHNcP`,
+ListRecommendedSkills `z11P6b`, SetManagedSkillEnabled `pdelZc`,
+AddRecommendedSkill `fqaGEc`, MigrateBot `UkGqGc`, DeleteTask `Q4Gw3c`,
+UpdateTask `HRoTod`, GetTasksInConversation `qWymEb`, MarkTasksAsRead
+`k81mDb`, DeleteRemyGoal `w4yNDb`, CreateCustomMcpServer `wZoKRb`,
+DeleteCustomMcpServer `CXdTEd`.
+
+Payload shapes proven:
+- ListManagedSkills/ListRemySchedules/GetAllTasks/ListRecommendedSkills:
+  empty request `[]`. ListCustomMcpServers: `[100, pageToken, true, false]`.
+- CreateManagedSkill: `[name, description]`; name must be slug
+  (lowercase/non-Latin/numbers/hyphens ≤64, error 1134). Returns
+  `[[skill]]`, skill = `[uuid, name, description, "", enabled,
+  version_path, [[[SKILL.md, content, mime]]], content, download_url,
+  [ts], …]`. Get/Delete: `[uuid]`. List propagation lag ~20s both ways
+  (live create→get→delete→list-empty cycle, cyc236ha).
+- PauseTask/ResumeTask/ConfirmTask/DeleteTask: `[taskId]`
+  (Confirm field1; Delete field2). Not yet live-exercised on a running
+  task (no running task available to pause safely).
+- **Agent send**: StreamGenerate `RxAFq` with
+  `userSelectedFeatureMode=40` at inner[49] (proto field 50). Live:
+  exact reply + Remy goal created (list n 21→22→23, channel
+  `gemini_app`). Mode 26 = plain chat (no goal). CreateTask `Jba3ib`
+  builds a scheduled task (query/conversationId/schedule), not Agent send.
+- ListVegaTasks `kSgaZb`: descriptor only in main bundle, no client
+  usage found; `[]` returns structured `[null,"",0]` — shape unverified.
