@@ -111,7 +111,11 @@ re-ask + the sha256 gates are what make it safe. Error 1173 on Agent
 turns = account usage limit (UI: "resets at 1:15 AM"), not auth. And server
 history drops the original task turn after follow-up turns, so capture
 `files` from the `--agent-task` pointer — `--agent-files` may return []
-later. Auth is still
+later. Convention (Peter-approved 2026-12-23): one Agent session per
+arxiv-lab paper — task + fetch follow-ups in one conversation
+(`--agent-cid` resume), next paper in a fresh `--agent-task`
+conversation (clean VM clone, no anchoring, UI renders last turn only).
+Auth is still
 the full cookie jar (`--cookies-file`, mode 600, identity-gate the
 account before write legs; jars rotate stale after ~1h heavy use).
 
