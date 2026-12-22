@@ -1057,13 +1057,13 @@ class TestAgentTaskFiles(unittest.TestCase):
 
     def _fetch_replies(self, data, corrupt_part=None, bad_sha=False):
         import base64 as _b64
+        import gzip as _gz
         import hashlib as _hl
-        import math as _math
         sha = "0" * 64 if bad_sha else _hl.sha256(data).hexdigest()
-        replies = [f"SHA256 {sha}\nSIZE {len(data)}"]
-        enc = _b64.b64encode(data).decode()
-        n = g._fetch_part_count(len(data))
-        chunk = g._fetch_chunk_len(len(data), n)
+        enc = _b64.b64encode(_gz.compress(data, 9, mtime=0)).decode()
+        replies = [f"SHA256 {sha}\nSIZE {len(data)}\nGZB64 {len(enc)}"]
+        n = g._fetch_part_count(len(enc))
+        chunk = g._fetch_chunk_len(len(enc), n)
         replies.append("\n".join(
             f"PART{i}_SHA256 "
             + _hl.sha256(enc[(i - 1) * chunk:i * chunk].encode()).hexdigest()
@@ -1086,15 +1086,20 @@ class TestAgentTaskFiles(unittest.TestCase):
     def test_parse_fetch_metadata_good_and_bad(self):
         sha = "ab" * 32
         self.assertEqual(
-            g._parse_fetch_metadata(f"SHA256 {sha}\nSIZE 12345"),
-            (sha, 12345))
+            g._parse_fetch_metadata(
+                f"SHA256 {sha}\nSIZE 12345\nGZB64 4000"),
+            (sha, 12345, 4000))
         self.assertEqual(   # surrounding prose tolerated, case folded
-            g._parse_fetch_metadata(f"ok\nSHA256 {sha.upper()}\nSIZE 7\n"),
-            (sha, 7))
+            g._parse_fetch_metadata(
+                f"ok\nSHA256 {sha.upper()}\nSIZE 7\nGZB64 24\n"),
+            (sha, 7, 24))
         self.assertIsNone(g._parse_fetch_metadata("NOT_FOUND"))
         self.assertIsNone(g._parse_fetch_metadata(f"SHA256 {sha}"))
         self.assertIsNone(g._parse_fetch_metadata("SIZE 10"))
-        self.assertIsNone(g._parse_fetch_metadata("SHA256 xyz\nSIZE 10"))
+        self.assertIsNone(g._parse_fetch_metadata(
+            f"SHA256 {sha}\nSIZE 10"))          # GZB64 missing
+        self.assertIsNone(g._parse_fetch_metadata(
+            "SHA256 xyz\nSIZE 10\nGZB64 24"))
 
     def test_extract_part_fences_whitespace(self):
         self.assertEqual(
@@ -1110,11 +1115,11 @@ class TestAgentTaskFiles(unittest.TestCase):
     def test_fetch_part_count_math(self):
         self.assertEqual(g._fetch_part_count(0), 1)
         self.assertEqual(g._fetch_part_count(100), 1)
-        # 24000 b64 chars = 18000 bytes exactly -> 1 part; +1 byte -> 2
-        self.assertEqual(g._fetch_part_count(18000), 1)
-        self.assertEqual(g._fetch_part_count(18001), 2)
-        self.assertEqual(g._fetch_part_count(18000 * 64), 64)
-        self.assertEqual(g._fetch_part_count(18000 * 64 + 1), 65)
+        # 12000 gzip-b64 chars per part
+        self.assertEqual(g._fetch_part_count(12000), 1)
+        self.assertEqual(g._fetch_part_count(12001), 2)
+        self.assertEqual(g._fetch_part_count(12000 * 64), 64)
+        self.assertEqual(g._fetch_part_count(12000 * 64 + 1), 65)
 
     def test_agent_web_send_resumes_cid(self):
         import asyncio
@@ -1129,13 +1134,14 @@ class TestAgentTaskFiles(unittest.TestCase):
 
     def test_fetch_reassembly_multipart(self):
         import asyncio, hashlib, tempfile
-        data = bytes(range(256)) * 200          # 51200 bytes -> 3 parts
+        import os as _os
+        data = _os.urandom(51200)               # incompressible -> >3 parts
         client, state = self._fake_client(self._fetch_replies(data))
         with tempfile.TemporaryDirectory() as td:
             ptr = asyncio.run(g._agent_fetch_file(
                 client, "c_fake_task", "out.patch", td, timeout=5))
             self.assertEqual(ptr["s"], len(data))
-            self.assertEqual(ptr["parts"], 3)
+            self.assertGreaterEqual(ptr["parts"], 3)
             self.assertEqual(ptr["sha256"], hashlib.sha256(data).hexdigest())
             self.assertEqual(Path(ptr["f"]).read_bytes(), data)
         # every turn resumed the same conversation
@@ -1144,7 +1150,8 @@ class TestAgentTaskFiles(unittest.TestCase):
 
     def test_fetch_one_retry_success(self):
         import asyncio, tempfile
-        data = b"x" * 40000                     # 3 parts, part 2 flaky
+        import os as _os
+        data = _os.urandom(40000)               # multi-part, part 2 flaky
         client, _ = self._fake_client(
             self._fetch_replies(data, corrupt_part=2))
         with tempfile.TemporaryDirectory() as td:
@@ -1170,9 +1177,9 @@ class TestAgentTaskFiles(unittest.TestCase):
             with self.assertRaises(g.AgentFetchError):
                 asyncio.run(g._agent_fetch_file(
                     client, "c_fake_task", "nope.patch", td, timeout=5))
-        big = 18000 * 65
+        big = 12000 * 65
         client, _ = self._fake_client(
-            [f"SHA256 {'ab' * 32}\nSIZE {big}"])
+            [f"SHA256 {'ab' * 32}\nSIZE {big}\nGZB64 {big}"])
         with tempfile.TemporaryDirectory() as td:
             with self.assertRaises(g.AgentFetchError) as cm:
                 asyncio.run(g._agent_fetch_file(

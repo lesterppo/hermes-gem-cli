@@ -95,16 +95,20 @@ gemini-cli --cookies-file jar.txt --agent-fetch-file NAME.patch \
 ```
 
 `--agent-fetch-file` runs in-conversation: metadata turn
-(`SHA256`/`SIZE`), per-part sha256 turn, then base64 in
-`PARTi_START`/`PARTi_END` chunks (24k chars/part, multiple-of-4 chunk
-length, cap 64 parts ≈1.15 MB). The Agent gets exact python3 one-liners
-to run (no model slicing/arithmetic); each part is sha256-verified on
-arrival with up to 3 attempts, whole-file size+sha256 verified before
-writing — failure is `AGENT_FETCH_FAILED` and writes nothing. Two live
-lessons (2026-12-22): LLM transcription of long base64 is lossy — a
-~32k part came back truncated (13.7k) and an unaligned split gave a
-+3-byte size mismatch; per-part hashes + re-ask are the fix, and the
-sha256 gates are what catch it. And server
+(`SHA256`/`SIZE`/`GZB64`), per-part sha256 turn, then gzip+base64 in
+`PARTi_START`/`PARTi_END` chunks of **gzip+base64** (12k chars/part,
+multiple-of-4 chunk length, cap 64 parts ≈576 KB compressed). The Agent
+gets exact python3 one-liners to run (no model slicing/arithmetic);
+each part is sha256-verified on arrival with up to 5 attempts,
+whole-file size+sha256 verified after gunzip before writing — failure
+is `AGENT_FETCH_FAILED` and writes nothing. Live lessons (2026-12-22/23):
+LLM transcription of long base64 is lossy — a ~32k part came back
+truncated (13.7k), an unaligned split gave a +3-byte mismatch, and raw
+base64 at 24k chars/part failed per-part sha256 3/3 attempts on a 97.6 KB
+patch; gzip (~3x shrink on text) + 12k parts fixed it — the same patch
+then fetched live in 3 parts / 197s, sha256 exact. Per-part hashes +
+re-ask + the sha256 gates are what make it safe. Error 1173 on Agent
+turns = account usage limit (UI: "resets at 1:15 AM"), not auth. And server
 history drops the original task turn after follow-up turns, so capture
 `files` from the `--agent-task` pointer — `--agent-files` may return []
 later. Auth is still

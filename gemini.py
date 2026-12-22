@@ -11,7 +11,7 @@ Output: {"ok":true,"f":"./out.md","s":1234,"b":2,"imgs":3,
 
 Repo: lesterppo/hermes-gem-cli (primary), lesterppo/gemini-web-cli (historical)
 """
-import asyncio, argparse, base64, contextvars, hashlib, json, math, os, re, shutil, shlex, subprocess, sys, time, webbrowser, xml.etree.ElementTree as ET
+import asyncio, argparse, base64, contextvars, gzip, hashlib, json, math, os, re, shutil, shlex, subprocess, sys, time, webbrowser, xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -1414,13 +1414,15 @@ async def _agent_web_send(client, prompt: str, timeout: float = 300.0,
 # `[file-tag: NAME]`; the server API exposes no attachment download
 # (--read-chat shows only the marker, no URL — live 2026-12-22).
 # Retrieval therefore runs in-conversation: ask the Agent for
-# sha256+size, then for the file's base64 in marked parts, reassemble
-# and verify locally. Protocol proven manually 2026-12-22 (~30k-char
-# parts); the CLI automation below is unit-tested, live CLI fetch
-# pending verification.
+# sha256+size, then for the file's gzip+base64 in marked parts,
+# reassemble, gunzip and verify locally. Live 2026-12-22/23: raw
+# base64 at 24k chars/part failed per-part sha256 after 3 attempts
+# (LLM transcription truncates/corrupts long base64); gzip shrinks
+# text payloads ~3x and 12k-char parts transcribe far more reliably.
 
-_AGENT_FETCH_PART_CHARS = 24000   # base64 chars per part turn
-_AGENT_FETCH_MAX_PARTS = 64       # ~1.15 MB file ceiling
+_AGENT_FETCH_PART_CHARS = 12000   # gzip-base64 chars per part turn
+_AGENT_FETCH_MAX_PARTS = 64       # ~576 KB compressed ceiling
+_AGENT_FETCH_ATTEMPTS = 5         # re-asks per part
 
 
 class AgentFetchError(RuntimeError):
@@ -1440,13 +1442,15 @@ def _parse_file_tags(text: str) -> list:
 
 
 def _parse_fetch_metadata(text: str):
-    """Parse the metadata turn: `SHA256 <64 hex>` + `SIZE <bytes>`
-    lines. Returns (sha256, size) or None if either is missing/bad."""
+    """Parse the metadata turn: `SHA256 <64 hex>`, `SIZE <bytes>` and
+    `GZB64 <chars>` lines. Returns (sha256, size, gzb64_len) or None
+    if any is missing/bad."""
     sha = re.search(r"(?m)^\s*SHA256\s+([0-9a-fA-F]{64})\s*$", text or "")
     size = re.search(r"(?m)^\s*SIZE\s+(\d+)\s*$", text or "")
-    if not sha or not size:
+    gzb64 = re.search(r"(?m)^\s*GZB64\s+(\d+)\s*$", text or "")
+    if not sha or not size or not gzb64:
         return None
-    return sha.group(1).lower(), int(size.group(1))
+    return sha.group(1).lower(), int(size.group(1)), int(gzb64.group(1))
 
 
 def _extract_part(text: str, i: int):
@@ -1463,10 +1467,9 @@ def _extract_part(text: str, i: int):
     return body
 
 
-def _fetch_part_count(size: int) -> int:
-    """Parts needed for `size` bytes at _AGENT_FETCH_PART_CHARS
-    base64 chars per turn (at least 1)."""
-    b64_len = 4 * math.ceil(size / 3) if size > 0 else 0
+def _fetch_part_count(b64_len: int) -> int:
+    """Parts needed for `b64_len` gzip-base64 chars at
+    _AGENT_FETCH_PART_CHARS chars per turn (at least 1)."""
     return max(1, math.ceil(b64_len / _AGENT_FETCH_PART_CHARS))
 
 
@@ -1479,11 +1482,10 @@ def _agent_task_pointer(out_path, size: int, cid, elapsed: float,
             "files": _parse_file_tags(text)}
 
 
-def _fetch_chunk_len(size: int, parts: int) -> int:
+def _fetch_chunk_len(b64_len: int, parts: int) -> int:
     """Base64 chars per part: ceil to a multiple of 4 so parts never
     split a base64 quantum (live 2026-12-22: unaligned split + LLM
     transcription gave a +3-byte size mismatch)."""
-    b64_len = 4 * math.ceil(size / 3) if size > 0 else 0
     return max(4, 4 * math.ceil(math.ceil(b64_len / parts) / 4))
 
 
@@ -1503,19 +1505,26 @@ def _parse_part_hashes(text: str, parts: int):
 async def _agent_fetch_file(client, cid: str, name: str, out_dir,
                             timeout: float = 600.0) -> dict:
     """Retrieve `name` from the Agent VM in conversation `cid` via
-    the base64-chunk protocol. The Agent is given exact python3
+    the gzip+base64-chunk protocol. The Agent is given exact python3
     one-liners to run (no model arithmetic/slicing), each chunk is
-    sha256-verified on arrival with up to 3 attempts per part
-    (LLM transcription of long base64 is lossy — live 2026-12-22:
-    truncated part, +3-byte mismatch), and size+sha256 of the whole
-    file are verified before writing anything. Raises
-    AgentFetchError (nothing written) on failure. Returns the
-    pointer dict (ok/f/s/sha256/parts/c)."""
+    sha256-verified on arrival with up to _AGENT_FETCH_ATTEMPTS
+    attempts per part (LLM transcription of long base64 is lossy —
+    live 2026-12-22/23: truncated part, +3-byte mismatch, 24k-char
+    part failing 3/3), and size+sha256 of the whole gunzipped file
+    are verified before writing anything. Raises AgentFetchError
+    (nothing written) on failure. Returns the pointer dict
+    (ok/f/s/sha256/parts/c)."""
+    meta_cmd = (
+        "python3 -c \"import base64,gzip,hashlib;"
+        f"d=open('{name}','rb').read();"
+        "print('SHA256',hashlib.sha256(d).hexdigest());"
+        "print('SIZE',len(d));"
+        "print('GZB64',len(base64.b64encode("
+        "gzip.compress(d,9,mtime=0))))\"")
     meta_prompt = (
         f"Retrieve a file you produced earlier in this conversation: {name}\n"
-        "Run sha256sum and wc -c on it in your working directory. "
-        "Reply with ONLY these two lines and nothing else:\n"
-        "SHA256 <hex digest>\nSIZE <byte count>\n"
+        f"Run exactly this command:\n{meta_cmd}\n"
+        "Reply with ONLY its output lines and nothing else.\n"
         "If the file does not exist, reply with ONLY: NOT_FOUND")
     text, _ = await _agent_web_send(client, meta_prompt,
                                     timeout=timeout, cid=cid)
@@ -1524,20 +1533,21 @@ async def _agent_fetch_file(client, cid: str, name: str, out_dir,
         raise AgentFetchError(
             f"metadata turn unparseable for {name!r} "
             f"(missing file?): {text[:200]!r}")
-    sha256, size = meta
-    parts = _fetch_part_count(size)
+    sha256, size, gzb64_len = meta
+    parts = _fetch_part_count(gzb64_len)
     if parts > _AGENT_FETCH_MAX_PARTS:
         raise AgentFetchError(
-            f"{name!r} is {size} bytes = {parts} parts, over the "
-            f"{_AGENT_FETCH_MAX_PARTS}-part cap "
-            f"(~{_AGENT_FETCH_MAX_PARTS * _AGENT_FETCH_PART_CHARS * 3 // 4} "
-            "bytes); split or compress it in the Agent VM first")
-    chunk = _fetch_chunk_len(size, parts)
+            f"{name!r} is {size} bytes ({gzb64_len} gzip-base64 "
+            f"chars = {parts} parts), over the "
+            f"{_AGENT_FETCH_MAX_PARTS}-part cap; split it in the "
+            "Agent VM first")
+    chunk = _fetch_chunk_len(gzb64_len, parts)
     # Per-part hashes first, so a corrupted transcription is caught
     # (and re-asked) per part instead of failing the whole file.
     hash_cmd = (
-        "python3 -c \"import base64,hashlib;"
-        f"s=base64.b64encode(open('{name}','rb').read()).decode();"
+        "python3 -c \"import base64,gzip,hashlib;"
+        f"s=base64.b64encode(gzip.compress(open('{name}','rb')"
+        ".read(),9,mtime=0)).decode();"
         "[print(f'PART{i+1}_SHA256',hashlib.sha256("
         f"s[i*{chunk}:(i+1)*{chunk}].encode()).hexdigest()) "
         f"for i in range({parts})]\"")
@@ -1554,8 +1564,9 @@ async def _agent_fetch_file(client, cid: str, name: str, out_dir,
     slices = []
     for i in range(1, parts + 1):
         part_cmd = (
-            "python3 -c \"import base64;"
-            f"s=base64.b64encode(open('{name}','rb').read()).decode();"
+            "python3 -c \"import base64,gzip;"
+            f"s=base64.b64encode(gzip.compress(open('{name}','rb')"
+            ".read(),9,mtime=0)).decode();"
             f"print(s[{(i - 1) * chunk}:{i * chunk}])\"")
         prompt = (
             f"Continue retrieving {name}. Run exactly this command:\n"
@@ -1563,13 +1574,15 @@ async def _agent_fetch_file(client, cid: str, name: str, out_dir,
             f"Reply with ONLY:\nPART{i}_START\n<the command output, "
             f"no line breaks>\nPART{i}_END\nNo other text.")
         part = None
-        for _attempt in range(3):   # transcription is lossy; re-ask
+        last_len = None
+        for _attempt in range(_AGENT_FETCH_ATTEMPTS):
             try:
                 text, _ = await _agent_web_send(client, prompt,
                                                 timeout=timeout, cid=cid)
             except Exception:
                 continue    # transient stream errors (e.g. 1173) retry
             cand = _extract_part(text, i)
+            last_len = len(cand) if cand is not None else None
             if cand is not None and hashlib.sha256(
                     cand.encode()).hexdigest() == part_hashes[i - 1]:
                 part = cand
@@ -1577,12 +1590,17 @@ async def _agent_fetch_file(client, cid: str, name: str, out_dir,
         if part is None:
             raise AgentFetchError(
                 f"part {i}/{parts} of {name!r} failed sha256 "
-                f"verification after 3 attempts; nothing written")
+                f"verification after {_AGENT_FETCH_ATTEMPTS} attempts "
+                f"(last candidate {last_len} chars, expected "
+                f"{min(chunk, gzb64_len - (i - 1) * chunk)}); "
+                "nothing written")
         slices.append(part)
     try:
-        data = base64.b64decode("".join(slices), validate=True)
+        data = gzip.decompress(
+            base64.b64decode("".join(slices), validate=True))
     except Exception as e:
-        raise AgentFetchError(f"base64 decode failed for {name!r}: {e}")
+        raise AgentFetchError(
+            f"gzip/base64 decode failed for {name!r}: {e}")
     if len(data) != size:
         raise AgentFetchError(
             f"size mismatch for {name!r}: got {len(data)} bytes, "
