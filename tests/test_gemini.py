@@ -778,13 +778,38 @@ class TestPositionalPromptRegressions(unittest.TestCase):
     """Deep test 2026-12-22: single-word positional prompts were eaten as
     Gem ids; missing upload files surfaced as AUTH_EXPIRED."""
 
-    def _run(self, cli, *args):
-        import subprocess, tempfile
-        env = dict(os.environ, HOME=tempfile.mkdtemp())
+    def _env(self):
+        """Subprocess env with a stub gemini_webapi/loguru on PYTHONPATH.
+
+        CI runs without gemini-webapi installed, so both CLIs exit
+        DEP_MISSING at import before argument parsing is reached — the
+        regressions below then fail for the wrong reason. The stub is
+        enough for these auth-failure paths (no client is constructed),
+        and makes the tests deterministic with or without the real dep."""
+        import tempfile
+        home = tempfile.mkdtemp()
+        stub = Path(home) / "stub"
+        (stub / "gemini_webapi").mkdir(parents=True)
+        (stub / "gemini_webapi" / "__init__.py").write_text(
+            "class GeminiClient:\n    pass\n")
+        (stub / "gemini_webapi" / "client.py").write_text(
+            "class Model:\n    BASIC_FLASH = BASIC_LITE = BASIC_THINKING = None\n")
+        (stub / "loguru.py").write_text(
+            "class _Logger:\n"
+            "    def remove(self, *a, **k): pass\n"
+            "    def add(self, *a, **k): pass\n"
+            "logger = _Logger()\n")
+        env = dict(os.environ, HOME=home,
+                   PYTHONPATH=str(stub) + os.pathsep + os.environ.get("PYTHONPATH", ""))
         env.pop("GEMINI_SID", None); env.pop("GEMINI_TS", None)
+        env.pop("GEMINI_COOKIES_FILE", None)
+        return env
+
+    def _run(self, cli, *args):
+        import subprocess
         r = subprocess.run([sys.executable, str(ROOT / cli), *args],
                            capture_output=True, text=True, timeout=30,
-                           env=env, stdin=subprocess.DEVNULL)
+                           env=self._env(), stdin=subprocess.DEVNULL)
         return json.loads(r.stdout.strip().splitlines()[-1])
 
     def test_gem_flag_single_word_prompt(self):
@@ -801,11 +826,10 @@ class TestPositionalPromptRegressions(unittest.TestCase):
         self.assertEqual(out["err"], "FILE_NOT_FOUND")
 
     def test_gem_cli_noargs_stdout_is_pure_json(self):
-        import subprocess, tempfile
-        env = dict(os.environ, HOME=tempfile.mkdtemp())
+        import subprocess
         r = subprocess.run([sys.executable, str(ROOT / "gem-cli.py")],
                            capture_output=True, text=True, timeout=30,
-                           env=env, stdin=subprocess.DEVNULL)
+                           env=self._env(), stdin=subprocess.DEVNULL)
         self.assertEqual(json.loads(r.stdout)["err"], "NO_URL")
 
 

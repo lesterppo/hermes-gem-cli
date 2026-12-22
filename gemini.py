@@ -953,7 +953,10 @@ class BrowserBatchRPC:
 
 def _extract_rpc_payloads(rpc_text: str, rpcid: str) -> list:
     """Pull inner JSON payloads for target rpcid from batchexecute response."""
-    from gemini_webapi.utils.parsing import extract_json_from_response, get_nested_value
+    try:
+        from gemini_webapi.utils.parsing import extract_json_from_response, get_nested_value
+    except ImportError:
+        return []   # no parser without the dep; caller fails the read cleanly
     out = []
     try:
         for part in extract_json_from_response(rpc_text):
