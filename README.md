@@ -332,6 +332,10 @@ gemini-cli --agent-vega-tasks           # ListVegaTasks kSgaZb [] (shape unverif
 gemini-cli --agent-skills               # ListManagedSkills cCSu7 []
 gemini-cli --agent-connectors           # ListCustomMcpServers SFvMZb [100,null,true,false]
 gemini-cli --agent-web "run a task"     # send: StreamGenerate featureMode 40
+gemini-cli --agent-web "more" --agent-cid <cid>  # follow-up turn, same VM
+gemini-cli --agent-task-file task.md -o reply.md # long sandbox-VM task (1800s)
+gemini-cli --agent-files <cid>          # [file-tag:] names in a conversation
+gemini-cli --agent-fetch-file NAME --agent-cid <cid> --out-dir DIR
 gemini-cli --agent-pause <task-id>      # PauseTask DH63Df [id] (also -resume/-confirm)
 gemini-cli --create-skill my-skill -p "instructions"  # CreateManagedSkill JnAqpb
 gemini-cli --list-skills                # cCSu7 (propagation lag ~20s)
@@ -359,6 +363,23 @@ creation (`via:create-skill`) since Gems migrated to Skills.
 Live status 2026-12-22: with a fresh jar (`--cookies-file`) reads are GREEN
 (cyc236es n=0 structured empties; cyc236ha list n=21 real goals). Stale
 jars fail `AUTH_EXPIRED` HTTP 401; jars rotate stale after ~1h heavy use.
+
+**Long tasks + file retrieval:** `--agent-task "prompt"` /
+`--agent-task-file FILE` run a long task on Google's sandbox VM (default
+`--agent-timeout` 1800; a 7m17s coding task live-verified 2026-12-22).
+The reply pointer lists `files` parsed from `[file-tag: NAME]` markers —
+the server API exposes no attachment download (`--read-chat` shows only
+the marker). `--agent-files CID` re-lists them; `--agent-fetch-file NAME
+--agent-cid CID [--out-dir DIR]` retrieves the file in-conversation
+(metadata `SHA256`/`SIZE` turn, then base64 `PARTi_START`/`PARTi_END`
+chunks at 24k chars/part, cap 64 parts ≈1.15 MB, one re-ask per
+malformed part, size+sha256 verified before writing; failure =
+`AGENT_FETCH_FAILED`, nothing written). `--agent-cid CID` also resumes a
+conversation for `--agent-web`/`--agent-task` follow-ups on the same VM.
+The base64 protocol + follow-up turns were proven manually 2026-12-22;
+CLI automation is unit-tested, live CLI fetch pending verification.
+Jar auth still required (`--cookies-file`, mode 600; identity-gate with
+`--account-status` before write legs).
 
 `gemini.py` has an adb headless driver for the app surface: it opens the sidebar
 entry (`Agent` or `Spark`), types the prompt, sends, then polls `uiautomator

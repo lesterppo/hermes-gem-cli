@@ -59,6 +59,14 @@ gemini-cli --agent-skills          # ListManagedSkills cCSu7 []
 gemini-cli --agent-connectors      # ListCustomMcpServers SFvMZb [100,null,true,false]
 gemini-cli --agent-web "prompt"    # send: StreamGenerate featureMode 40
                                    # (inner[49]=40; creates Remy goal)
+gemini-cli --agent-web "more" --agent-cid <cid>   # follow-up turn, same VM
+gemini-cli --agent-task-file task.md -o reply.md  # long sandbox-VM task
+                                   # (default --agent-timeout 1800; pointer
+                                   #  JSON lists `files` from [file-tag:] markers)
+gemini-cli --agent-task "prompt" --agent-cid <cid>  # long follow-up task
+gemini-cli --agent-files <cid>     # list [file-tag:] names in a conversation
+gemini-cli --agent-fetch-file NAME --agent-cid <cid> --out-dir DIR
+                                   # retrieve NAME from the Agent VM
 gemini-cli --agent-pause <id>      # PauseTask DH63Df [id] (also -resume/-confirm)
 gemini-cli --create-skill name -p "instructions"  # JnAqpb [slug, desc]
 gemini-cli --list-skills           # cCSu7 (~20s propagation lag)
@@ -69,6 +77,39 @@ gemini-cli --delete-skill <uuid>   # SL49ud [uuid]
 Payloads are bundle-evidenced (249-method BardFrontendService table);
 empty payloads are a failed read, not an empty list. HTTP 401 classifies
 `AUTH_EXPIRED`. `--create-gem` routes to skill creation (`via:create-skill`).
+
+Long tasks + file retrieval (live 2026-12-22): `--agent-web` ran a 7m17s
+coding task on Google's sandbox VM; the reply ended with
+`[file-tag: NAME.patch]` but the server API exposes **no attachment
+download** (`--read-chat` shows only the marker, no URL). Workflow:
+
+```bash
+gemini-cli --cookies-file jar.txt --account-status   # identity-gate first
+gemini-cli --cookies-file jar.txt --agent-task-file task.md -o reply.md
+# -> {"ok":true,"f":"reply.md","s":5213,"agent_web":true,"c":"c_...",
+#     "t":436.8,"files":["NAME.patch"]}
+gemini-cli --cookies-file jar.txt --agent-files c_...          # re-list
+gemini-cli --cookies-file jar.txt --agent-fetch-file NAME.patch \
+    --agent-cid c_... --out-dir ./out
+# -> {"ok":true,"f":"out/NAME.patch","s":...,"sha256":"...","parts":N,...}
+```
+
+`--agent-fetch-file` runs in-conversation: metadata turn
+(`SHA256`/`SIZE`), per-part sha256 turn, then base64 in
+`PARTi_START`/`PARTi_END` chunks (24k chars/part, multiple-of-4 chunk
+length, cap 64 parts ≈1.15 MB). The Agent gets exact python3 one-liners
+to run (no model slicing/arithmetic); each part is sha256-verified on
+arrival with up to 3 attempts, whole-file size+sha256 verified before
+writing — failure is `AGENT_FETCH_FAILED` and writes nothing. Two live
+lessons (2026-12-22): LLM transcription of long base64 is lossy — a
+~32k part came back truncated (13.7k) and an unaligned split gave a
++3-byte size mismatch; per-part hashes + re-ask are the fix, and the
+sha256 gates are what catch it. And server
+history drops the original task turn after follow-up turns, so capture
+`files` from the `--agent-task` pointer — `--agent-files` may return []
+later. Auth is still
+the full cookie jar (`--cookies-file`, mode 600, identity-gate the
+account before write legs; jars rotate stale after ~1h heavy use).
 
 ### Android app, headless via adb
 

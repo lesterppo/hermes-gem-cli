@@ -11,7 +11,7 @@ Output: {"ok":true,"f":"./out.md","s":1234,"b":2,"imgs":3,
 
 Repo: lesterppo/hermes-gem-cli (primary), lesterppo/gemini-web-cli (historical)
 """
-import asyncio, argparse, contextvars, json, os, re, shutil, shlex, subprocess, sys, time, webbrowser, xml.etree.ElementTree as ET
+import asyncio, argparse, base64, contextvars, hashlib, json, math, os, re, shutil, shlex, subprocess, sys, time, webbrowser, xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -1390,18 +1390,213 @@ async def _poll_media(client, cid, kind, timeout, interval=8.0):
         await asyncio.sleep(min(interval, max(0.0, deadline - time.monotonic())))
     return None, last_text
 
-async def _agent_web_send(client, prompt: str, timeout: float = 300.0):
+async def _agent_web_send(client, prompt: str, timeout: float = 300.0,
+                          cid: str | None = None):
     """Send one prompt to web Agent: StreamGenerate with
     userSelectedFeatureMode=40 (inner[49]). Live-proven cyc236ha
-    2026-12-22 (exact reply, Remy goal created). Returns (text, cid)."""
+    2026-12-22 (exact reply, Remy goal created; a 7m17s coding task
+    on Google's sandbox VM the same day). With cid, resume that
+    conversation (follow-up turn, same VM working dir — proven
+    manually 2026-12-22 via start_chat(metadata=[cid, ""])).
+    Returns (text, cid)."""
     _install_media_proxy()
-    chat = client.start_chat()
+    chat = client.start_chat(metadata=[cid, ""]) if cid else client.start_chat()
     token = _feature_ctx.set(AGENT_FEATURE_MODE)
     try:
         resp = await asyncio.wait_for(chat.send_message(prompt), timeout=timeout)
     finally:
         _feature_ctx.reset(token)
-    return (resp.text or ""), chat.cid
+    return (resp.text or ""), (chat.cid or cid)
+
+
+# ── Agent task files: [file-tag:] markers + base64 retrieval ──────
+# A long Agent task that produces a file on its VM ends its reply with
+# `[file-tag: NAME]`; the server API exposes no attachment download
+# (--read-chat shows only the marker, no URL — live 2026-12-22).
+# Retrieval therefore runs in-conversation: ask the Agent for
+# sha256+size, then for the file's base64 in marked parts, reassemble
+# and verify locally. Protocol proven manually 2026-12-22 (~30k-char
+# parts); the CLI automation below is unit-tested, live CLI fetch
+# pending verification.
+
+_AGENT_FETCH_PART_CHARS = 24000   # base64 chars per part turn
+_AGENT_FETCH_MAX_PARTS = 64       # ~1.15 MB file ceiling
+
+
+class AgentFetchError(RuntimeError):
+    """--agent-fetch-file failure; code is the pointer-JSON err."""
+    code = "AGENT_FETCH_FAILED"
+
+
+def _parse_file_tags(text: str) -> list:
+    """Attachment names from `[file-tag: NAME]` markers, deduped,
+    order preserved."""
+    seen, out = set(), []
+    for name in re.findall(r"\[file-tag:\s*([^\]\s]+)\s*\]", text or ""):
+        if name not in seen:
+            seen.add(name)
+            out.append(name)
+    return out
+
+
+def _parse_fetch_metadata(text: str):
+    """Parse the metadata turn: `SHA256 <64 hex>` + `SIZE <bytes>`
+    lines. Returns (sha256, size) or None if either is missing/bad."""
+    sha = re.search(r"(?m)^\s*SHA256\s+([0-9a-fA-F]{64})\s*$", text or "")
+    size = re.search(r"(?m)^\s*SIZE\s+(\d+)\s*$", text or "")
+    if not sha or not size:
+        return None
+    return sha.group(1).lower(), int(size.group(1))
+
+
+def _extract_part(text: str, i: int):
+    """Base64 slice between PART{i}_START / PART{i}_END markers,
+    whitespace and code fences stripped. None if absent or the
+    content is not base64-shaped."""
+    m = re.search(rf"PART{i}_START(.*?)PART{i}_END", text or "", re.S)
+    if not m:
+        return None
+    body = re.sub(r"```[A-Za-z0-9_-]*", "", m.group(1))
+    body = re.sub(r"\s+", "", body)
+    if not body or not re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", body):
+        return None
+    return body
+
+
+def _fetch_part_count(size: int) -> int:
+    """Parts needed for `size` bytes at _AGENT_FETCH_PART_CHARS
+    base64 chars per turn (at least 1)."""
+    b64_len = 4 * math.ceil(size / 3) if size > 0 else 0
+    return max(1, math.ceil(b64_len / _AGENT_FETCH_PART_CHARS))
+
+
+def _agent_task_pointer(out_path, size: int, cid, elapsed: float,
+                        text: str) -> dict:
+    """Pointer JSON for --agent-task/-file (files = [file-tag:] names
+    the Agent produced, retrievable via --agent-fetch-file)."""
+    return {"ok": True, "f": str(out_path), "s": size,
+            "agent_web": True, "c": cid, "t": round(elapsed, 1),
+            "files": _parse_file_tags(text)}
+
+
+def _fetch_chunk_len(size: int, parts: int) -> int:
+    """Base64 chars per part: ceil to a multiple of 4 so parts never
+    split a base64 quantum (live 2026-12-22: unaligned split + LLM
+    transcription gave a +3-byte size mismatch)."""
+    b64_len = 4 * math.ceil(size / 3) if size > 0 else 0
+    return max(4, 4 * math.ceil(math.ceil(b64_len / parts) / 4))
+
+
+def _parse_part_hashes(text: str, parts: int):
+    """Parse `PART{i}_SHA256 <hex>` lines for i in 1..parts.
+    Returns list of hex digests or None if any is missing/bad."""
+    out = []
+    for i in range(1, parts + 1):
+        m = re.search(rf"(?m)^\s*PART{i}_SHA256\s+([0-9a-fA-F]{{64}})\s*$",
+                      text or "")
+        if not m:
+            return None
+        out.append(m.group(1).lower())
+    return out
+
+
+async def _agent_fetch_file(client, cid: str, name: str, out_dir,
+                            timeout: float = 600.0) -> dict:
+    """Retrieve `name` from the Agent VM in conversation `cid` via
+    the base64-chunk protocol. The Agent is given exact python3
+    one-liners to run (no model arithmetic/slicing), each chunk is
+    sha256-verified on arrival with up to 3 attempts per part
+    (LLM transcription of long base64 is lossy — live 2026-12-22:
+    truncated part, +3-byte mismatch), and size+sha256 of the whole
+    file are verified before writing anything. Raises
+    AgentFetchError (nothing written) on failure. Returns the
+    pointer dict (ok/f/s/sha256/parts/c)."""
+    meta_prompt = (
+        f"Retrieve a file you produced earlier in this conversation: {name}\n"
+        "Run sha256sum and wc -c on it in your working directory. "
+        "Reply with ONLY these two lines and nothing else:\n"
+        "SHA256 <hex digest>\nSIZE <byte count>\n"
+        "If the file does not exist, reply with ONLY: NOT_FOUND")
+    text, _ = await _agent_web_send(client, meta_prompt,
+                                    timeout=timeout, cid=cid)
+    meta = _parse_fetch_metadata(text)
+    if meta is None:
+        raise AgentFetchError(
+            f"metadata turn unparseable for {name!r} "
+            f"(missing file?): {text[:200]!r}")
+    sha256, size = meta
+    parts = _fetch_part_count(size)
+    if parts > _AGENT_FETCH_MAX_PARTS:
+        raise AgentFetchError(
+            f"{name!r} is {size} bytes = {parts} parts, over the "
+            f"{_AGENT_FETCH_MAX_PARTS}-part cap "
+            f"(~{_AGENT_FETCH_MAX_PARTS * _AGENT_FETCH_PART_CHARS * 3 // 4} "
+            "bytes); split or compress it in the Agent VM first")
+    chunk = _fetch_chunk_len(size, parts)
+    # Per-part hashes first, so a corrupted transcription is caught
+    # (and re-asked) per part instead of failing the whole file.
+    hash_cmd = (
+        "python3 -c \"import base64,hashlib;"
+        f"s=base64.b64encode(open('{name}','rb').read()).decode();"
+        "[print(f'PART{i+1}_SHA256',hashlib.sha256("
+        f"s[i*{chunk}:(i+1)*{chunk}].encode()).hexdigest()) "
+        f"for i in range({parts})]\"")
+    hash_prompt = (
+        f"Continue retrieving {name}. Run exactly this command:\n"
+        f"{hash_cmd}\n"
+        "Reply with ONLY its output lines and nothing else.")
+    text, _ = await _agent_web_send(client, hash_prompt,
+                                    timeout=timeout, cid=cid)
+    part_hashes = _parse_part_hashes(text, parts)
+    if part_hashes is None:
+        raise AgentFetchError(
+            f"part-hash turn unparseable for {name!r}: {text[:200]!r}")
+    slices = []
+    for i in range(1, parts + 1):
+        part_cmd = (
+            "python3 -c \"import base64;"
+            f"s=base64.b64encode(open('{name}','rb').read()).decode();"
+            f"print(s[{(i - 1) * chunk}:{i * chunk}])\"")
+        prompt = (
+            f"Continue retrieving {name}. Run exactly this command:\n"
+            f"{part_cmd}\n"
+            f"Reply with ONLY:\nPART{i}_START\n<the command output, "
+            f"no line breaks>\nPART{i}_END\nNo other text.")
+        part = None
+        for _attempt in range(3):   # transcription is lossy; re-ask
+            try:
+                text, _ = await _agent_web_send(client, prompt,
+                                                timeout=timeout, cid=cid)
+            except Exception:
+                continue    # transient stream errors (e.g. 1173) retry
+            cand = _extract_part(text, i)
+            if cand is not None and hashlib.sha256(
+                    cand.encode()).hexdigest() == part_hashes[i - 1]:
+                part = cand
+                break
+        if part is None:
+            raise AgentFetchError(
+                f"part {i}/{parts} of {name!r} failed sha256 "
+                f"verification after 3 attempts; nothing written")
+        slices.append(part)
+    try:
+        data = base64.b64decode("".join(slices), validate=True)
+    except Exception as e:
+        raise AgentFetchError(f"base64 decode failed for {name!r}: {e}")
+    if len(data) != size:
+        raise AgentFetchError(
+            f"size mismatch for {name!r}: got {len(data)} bytes, "
+            f"expected {size}; nothing written")
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != sha256:
+        raise AgentFetchError(
+            f"sha256 mismatch for {name!r}: got {digest}, "
+            f"expected {sha256}; nothing written")
+    out_path = Path(out_dir) / Path(name).name
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(data)
+    return {"ok": True, "f": str(out_path), "s": len(data),
+            "sha256": digest, "parts": parts, "c": cid}
 
 async def _generate_media(client, prompt, kind, aspect=_ASPECT_LANDSCAPE, timeout=600.0):
     """Full media pipeline. Returns (media_obj, cid, text).
@@ -1968,14 +2163,32 @@ Output: compact JSON pointer on stdout, full response on disk.""")
                        help="Run the prompt on Gemini Agent (Android app via adb, headless)")
         p.add_argument("--agent-device", metavar="SERIAL", dest="agent_device",
                        help="adb serial for --agent (default: ANDROID_SERIAL or first device)")
-        p.add_argument("--agent-timeout", type=int, default=300, metavar="SEC",
-                       dest="agent_timeout", help="Agent reply timeout (default 300)")
+        p.add_argument("--agent-timeout", type=int, default=None, metavar="SEC",
+                       dest="agent_timeout",
+                       help="Agent reply timeout (default 300; 1800 for --agent-task/-file)")
         p.add_argument("--agent-fresh", action="store_true", dest="agent_fresh",
                        help="Force-stop Gemini/Google app before driving --agent")
         # Web Agent (/agent, live 2026-12-22): send = StreamGenerate
         # featureMode 40; reads/mutations via batchexecute (bundle-evidenced).
         p.add_argument("--agent-web", dest="agent_web_prompt", metavar="PROMPT",
                        help="Send a task to web Agent (featureMode 40; creates a Remy goal)")
+        p.add_argument("--agent-cid", dest="agent_cid", metavar="CID",
+                       help="Resume this Agent conversation for --agent-web/"
+                            "--agent-task/-file (follow-up turn, same VM) "
+                            "or name it for --agent-fetch-file")
+        p.add_argument("--agent-task", dest="agent_task_prompt", metavar="PROMPT",
+                       help="Long Agent task on Google's sandbox VM "
+                            "(default timeout 1800; pointer lists [file-tag:] files)")
+        p.add_argument("--agent-task-file", dest="agent_task_file", metavar="FILE",
+                       help="Long Agent task, prompt read from FILE (no shell quoting)")
+        p.add_argument("--agent-files", dest="agent_files_cid", metavar="CID",
+                       help="List [file-tag:] attachment names in an Agent "
+                            "conversation (retrieve with --agent-fetch-file)")
+        p.add_argument("--agent-fetch-file", dest="agent_fetch_name", metavar="NAME",
+                       help="Retrieve NAME from the Agent VM in --agent-cid "
+                            "conversation via verified base64 chunks")
+        p.add_argument("--out-dir", dest="out_dir", metavar="DIR",
+                       help="Directory for --agent-fetch-file output (default cwd)")
         p.add_argument("--agent-list", action="store_true", dest="agent_list",
                        help="List web Agent goals (ListRemyGoals GS7W1)")
         p.add_argument("--agent-get", dest="agent_get_id", metavar="ID",
@@ -2030,6 +2243,9 @@ Output: compact JSON pointer on stdout, full response on disk.""")
         args.timeout_explicit = args.timeout is not None
         if args.timeout is None:
             args.timeout = 120
+        args.agent_timeout_explicit = args.agent_timeout is not None
+        if args.agent_timeout is None:
+            args.agent_timeout = 300
         self.raw_mode = args.raw_mode or args.quiet
         _RAW_STDERR[0] = self.raw_mode
         if getattr(args, "cookies_file", None):
@@ -2083,9 +2299,93 @@ Output: compact JSON pointer on stdout, full response on disk.""")
         elif args.agent_skills: _agent_read = ("skills", None)
         elif args.agent_connectors: _agent_read = ("connectors", None)
         if _agent_read or args.agent_web_prompt is not None or \
+                args.agent_task_prompt is not None or args.agent_task_file or \
+                args.agent_files_cid or args.agent_fetch_name or \
                 args.agent_pause_id or args.agent_resume_id or args.agent_confirm_id:
             sid, ts = resolve_auth(preferred_browser=args.browser or os.getenv("GEMINI_BROWSER"))
             _t0 = time.time()
+            if args.agent_fetch_name:
+                if not args.agent_cid:
+                    fail("NO_CID", "--agent-fetch-file needs --agent-cid CID "
+                         "(the Agent conversation that produced the file).")
+                try:
+                    client = _make_client(sid, ts)
+                    await asyncio.wait_for(client.init(), timeout=90)
+                    ptr = await _agent_fetch_file(
+                        client, args.agent_cid, args.agent_fetch_name,
+                        args.out_dir or ".",
+                        timeout=max(30, args.agent_timeout))
+                except AgentFetchError as e:
+                    fail(e.code, str(e)[:500],
+                         {"agent_web": True, "c": args.agent_cid,
+                          "retry": False})
+                except Exception as e:
+                    fail(_agent_error_kind(str(e)), str(e)[:300],
+                         {"agent_web": True, "retry": False})
+                ptr["f"] = self._short(Path(ptr["f"]))
+                ptr["agent_web"] = True
+                ptr["t"] = round(time.time() - _t0, 1)
+                print(json.dumps(ptr))
+                return
+            if args.agent_files_cid:
+                try:
+                    client = _make_client(sid, ts)
+                    await asyncio.wait_for(client.init(), timeout=90)
+                    history = await client.read_chat(
+                        args.agent_files_cid, limit=args.limit)
+                    turns = list(reversed(history.turns)) if history \
+                        and history.turns else []
+                except Exception as e:
+                    fail(_agent_error_kind(str(e)), str(e)[:300],
+                         {"agent_web": True, "retry": False})
+                if not turns:
+                    fail("CHAT_NOT_FOUND",
+                         f"Chat {args.agent_files_cid} not found or empty.")
+                files = []
+                for t in turns:
+                    if t.role == "model":
+                        for name in _parse_file_tags(t.text or ""):
+                            if name not in files:
+                                files.append(name)
+                print(json.dumps({"ok": True, "agent_web": True,
+                                  "c": args.agent_files_cid,
+                                  "files": files, "n": len(files),
+                                  "t": round(time.time() - _t0, 1)}))
+                return
+            if args.agent_task_prompt is not None or args.agent_task_file:
+                if args.agent_task_file:
+                    try:
+                        prompt = Path(args.agent_task_file).read_text(
+                            encoding="utf-8").strip()
+                    except OSError as e:
+                        fail("FILE_NOT_FOUND", str(e)[:300])
+                else:
+                    prompt = (args.agent_task_prompt
+                              or " ".join(args.prompt or [])).strip()
+                if not prompt:
+                    fail("NO_PROMPT", "No prompt for --agent-task/-file.")
+                if args.brief:
+                    prompt = "Be concise. " + prompt
+                _task_timeout = args.agent_timeout \
+                    if args.agent_timeout_explicit else 1800
+                try:
+                    client = _make_client(sid, ts)
+                    await asyncio.wait_for(client.init(), timeout=90)
+                    text, cid = await _agent_web_send(
+                        client, prompt, timeout=max(30, _task_timeout),
+                        cid=args.agent_cid)
+                except Exception as e:
+                    fail(_agent_error_kind(str(e)), str(e)[:300],
+                         {"agent_web": True, "retry": False})
+                out_path = Path(args.output) if args.output else Path(
+                    f"/tmp/gemini-agent-task-"
+                    f"{datetime.now().strftime('%Y%m%d-%H%M%S')}.md")
+                out_path.write_text(text, encoding="utf-8")
+                ptr = _agent_task_pointer(
+                    self._short(out_path), out_path.stat().st_size, cid,
+                    time.time() - _t0, text)
+                print(json.dumps(ptr))
+                return
             if args.agent_web_prompt is not None:
                 prompt = (args.agent_web_prompt or " ".join(args.prompt or [])).strip()
                 if not prompt:
@@ -2096,7 +2396,8 @@ Output: compact JSON pointer on stdout, full response on disk.""")
                     client = _make_client(sid, ts)
                     await asyncio.wait_for(client.init(), timeout=90)
                     text, cid = await _agent_web_send(
-                        client, prompt, timeout=max(30, args.agent_timeout))
+                        client, prompt, timeout=max(30, args.agent_timeout),
+                        cid=args.agent_cid)
                 except Exception as e:
                     fail(_agent_error_kind(str(e)), str(e)[:300],
                          {"agent_web": True, "retry": False})

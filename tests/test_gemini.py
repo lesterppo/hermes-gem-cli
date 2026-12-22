@@ -1025,3 +1025,165 @@ class TestCyc236haLiveFixes(unittest.TestCase):
         p = json.loads(buf.getvalue())
         self.assertEqual(p["cid"], "c_abc123")
         self.assertTrue(p["dr"])
+
+
+class TestAgentTaskFiles(unittest.TestCase):
+    """Long Agent tasks + [file-tag:] retrieval (2026-12-22): a 7m17s
+    sandbox-VM coding task ended with `[file-tag: NAME.patch]` and no
+    downloadable attachment; retrieval is the in-conversation
+    sha256/size + base64-parts protocol. Fakes only, no network."""
+
+    def _fake_client(self, replies):
+        """Client whose chat answers scripted replies in order and
+        records prompts + start_chat metadata."""
+        state = {"prompts": [], "metadata": [], "replies": list(replies)}
+
+        class _Resp:
+            def __init__(self, text): self.text = text
+
+        class _Chat:
+            cid = "c_fake_task"
+
+            async def send_message(self, prompt):
+                state["prompts"].append(prompt)
+                return _Resp(state["replies"].pop(0))
+
+        class _Client:
+            def start_chat(self, metadata=None):
+                state["metadata"].append(metadata)
+                return _Chat()
+
+        return _Client(), state
+
+    def _fetch_replies(self, data, corrupt_part=None, bad_sha=False):
+        import base64 as _b64
+        import hashlib as _hl
+        import math as _math
+        sha = "0" * 64 if bad_sha else _hl.sha256(data).hexdigest()
+        replies = [f"SHA256 {sha}\nSIZE {len(data)}"]
+        enc = _b64.b64encode(data).decode()
+        n = g._fetch_part_count(len(data))
+        chunk = g._fetch_chunk_len(len(data), n)
+        replies.append("\n".join(
+            f"PART{i}_SHA256 "
+            + _hl.sha256(enc[(i - 1) * chunk:i * chunk].encode()).hexdigest()
+            for i in range(1, n + 1)))
+        for i in range(1, n + 1):
+            part = enc[(i - 1) * chunk:i * chunk]
+            if corrupt_part == i:
+                replies.append("no markers here")
+            replies.append(f"PART{i}_START\n{part}\nPART{i}_END")
+        return replies
+
+    def test_parse_file_tags_dedup_order(self):
+        text = ("done [file-tag: a.patch] and [file-tag: b.txt]\n"
+                "again [file-tag: a.patch] [file-tag:  c.log ]")
+        self.assertEqual(g._parse_file_tags(text),
+                         ["a.patch", "b.txt", "c.log"])
+        self.assertEqual(g._parse_file_tags("no files"), [])
+        self.assertEqual(g._parse_file_tags(""), [])
+
+    def test_parse_fetch_metadata_good_and_bad(self):
+        sha = "ab" * 32
+        self.assertEqual(
+            g._parse_fetch_metadata(f"SHA256 {sha}\nSIZE 12345"),
+            (sha, 12345))
+        self.assertEqual(   # surrounding prose tolerated, case folded
+            g._parse_fetch_metadata(f"ok\nSHA256 {sha.upper()}\nSIZE 7\n"),
+            (sha, 7))
+        self.assertIsNone(g._parse_fetch_metadata("NOT_FOUND"))
+        self.assertIsNone(g._parse_fetch_metadata(f"SHA256 {sha}"))
+        self.assertIsNone(g._parse_fetch_metadata("SIZE 10"))
+        self.assertIsNone(g._parse_fetch_metadata("SHA256 xyz\nSIZE 10"))
+
+    def test_extract_part_fences_whitespace(self):
+        self.assertEqual(
+            g._extract_part("PART1_START\n```\nQUJD\nREVG\n```\nPART1_END", 1),
+            "QUJDREVG")
+        self.assertEqual(
+            g._extract_part("pre PART2_START QUJD REVG PART2_END post", 2),
+            "QUJDREVG")
+        self.assertIsNone(g._extract_part("PART1_START QUJD", 1))
+        self.assertIsNone(g._extract_part("PART1_START !!! PART1_END", 1))
+        self.assertIsNone(g._extract_part("PART2_START QUJD PART2_END", 1))
+
+    def test_fetch_part_count_math(self):
+        self.assertEqual(g._fetch_part_count(0), 1)
+        self.assertEqual(g._fetch_part_count(100), 1)
+        # 24000 b64 chars = 18000 bytes exactly -> 1 part; +1 byte -> 2
+        self.assertEqual(g._fetch_part_count(18000), 1)
+        self.assertEqual(g._fetch_part_count(18001), 2)
+        self.assertEqual(g._fetch_part_count(18000 * 64), 64)
+        self.assertEqual(g._fetch_part_count(18000 * 64 + 1), 65)
+
+    def test_agent_web_send_resumes_cid(self):
+        import asyncio
+        client, state = self._fake_client(["follow-up reply"])
+        text, cid = asyncio.run(g._agent_web_send(
+            client, "next", timeout=5, cid="c_existing"))
+        self.assertEqual((text, cid), ("follow-up reply", "c_fake_task"))
+        self.assertEqual(state["metadata"], [["c_existing", ""]])
+        client, state = self._fake_client(["fresh reply"])
+        asyncio.run(g._agent_web_send(client, "hi", timeout=5))
+        self.assertEqual(state["metadata"], [None])
+
+    def test_fetch_reassembly_multipart(self):
+        import asyncio, hashlib, tempfile
+        data = bytes(range(256)) * 200          # 51200 bytes -> 3 parts
+        client, state = self._fake_client(self._fetch_replies(data))
+        with tempfile.TemporaryDirectory() as td:
+            ptr = asyncio.run(g._agent_fetch_file(
+                client, "c_fake_task", "out.patch", td, timeout=5))
+            self.assertEqual(ptr["s"], len(data))
+            self.assertEqual(ptr["parts"], 3)
+            self.assertEqual(ptr["sha256"], hashlib.sha256(data).hexdigest())
+            self.assertEqual(Path(ptr["f"]).read_bytes(), data)
+        # every turn resumed the same conversation
+        self.assertTrue(all(m == ["c_fake_task", ""]
+                            for m in state["metadata"]))
+
+    def test_fetch_one_retry_success(self):
+        import asyncio, tempfile
+        data = b"x" * 40000                     # 3 parts, part 2 flaky
+        client, _ = self._fake_client(
+            self._fetch_replies(data, corrupt_part=2))
+        with tempfile.TemporaryDirectory() as td:
+            ptr = asyncio.run(g._agent_fetch_file(
+                client, "c_fake_task", "out.bin", td, timeout=5))
+            self.assertEqual(Path(ptr["f"]).read_bytes(), data)
+
+    def test_fetch_sha_mismatch_writes_nothing(self):
+        import asyncio, tempfile
+        data = b"hello agent vm"
+        client, _ = self._fake_client(
+            self._fetch_replies(data, bad_sha=True))
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(g.AgentFetchError):
+                asyncio.run(g._agent_fetch_file(
+                    client, "c_fake_task", "out.bin", td, timeout=5))
+            self.assertEqual(list(Path(td).iterdir()), [])
+
+    def test_fetch_missing_file_and_oversize(self):
+        import asyncio, tempfile
+        client, _ = self._fake_client(["NOT_FOUND"])
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(g.AgentFetchError):
+                asyncio.run(g._agent_fetch_file(
+                    client, "c_fake_task", "nope.patch", td, timeout=5))
+        big = 18000 * 65
+        client, _ = self._fake_client(
+            [f"SHA256 {'ab' * 32}\nSIZE {big}"])
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(g.AgentFetchError) as cm:
+                asyncio.run(g._agent_fetch_file(
+                    client, "c_fake_task", "big.bin", td, timeout=5))
+            self.assertIn(str(big), str(cm.exception))
+
+    def test_agent_task_pointer_files_field(self):
+        ptr = g._agent_task_pointer(
+            "/tmp/reply.md", 5213, "c_b8fake", 436.8,
+            "done\n[file-tag: x.patch]\n[file-tag: y.log]")
+        self.assertEqual(ptr, {"ok": True, "f": "/tmp/reply.md",
+                               "s": 5213, "agent_web": True,
+                               "c": "c_b8fake", "t": 436.8,
+                               "files": ["x.patch", "y.log"]})
