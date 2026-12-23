@@ -191,6 +191,9 @@ def friendly_model_label(model) -> str:
         return _MODEL_LABEL_MAP.get(model.get("model_name", ""), model.get("model_name", "lite"))
     if hasattr(model, 'name'):
         return _MODEL_LABEL_MAP.get(model.name, model.name.lower())
+    if getattr(model, 'model_name', None):
+        return _MODEL_LABEL_MAP.get(model.model_name,
+                                    model.model_name.lower())
     if isinstance(model, str):
         return _MODEL_LABEL_MAP.get(model, model.lower())
     return str(model)
@@ -292,6 +295,12 @@ def resolve_model_enum(model_str: str | None, thinking: str | None = None):
 
 def resolve_model_string(client, model_str: str) -> str:
     q = model_str.lower().strip()
+    if q == "auto":
+        # Account default (the Task tab composer's Auto): no model
+        # header, Google picks. Returning the literal "auto" would
+        # fail on accounts whose registered name is localised
+        # (e.g. gemini-自動).
+        return None
     if q in ("thinking", "think"):
         try: return GeminiModel.BASIC_THINKING
         except AttributeError: pass
@@ -1390,20 +1399,52 @@ async def _poll_media(client, cid, kind, timeout, interval=8.0):
         await asyncio.sleep(min(interval, max(0.0, deadline - time.monotonic())))
     return None, last_text
 
+def _agent_model(client, requested: str | None = None,
+                 thinking: str | None = None):
+    """Resolve -m/--thinking for an Agent/Task send.
+
+    Before 2026-12-23 the agent path ignored -m entirely: every
+    --agent-web/--agent-task turn went out as a plain-chat payload
+    with only inner[49]=40 injected and no model header, whatever
+    the caller asked for. Now an explicit -m (incl. the Task-tab
+    registered names helium/neon, and auto = account default) and
+    --thinking are resolved exactly like direct chat. No -m keeps
+    the account default — that matches the web Task tab composer,
+    which also sits on Auto (docs/agent-backend.md); we do not
+    invent Task-specific payload fields beyond featureMode 40,
+    which the 2026-12-23 ppoppo205 UI-vs-CLI comparison proved
+    sufficient (identical goal shape and sandbox either way).
+    Returns (model, extended_thinking) for _agent_web_send."""
+    if not requested and not thinking:
+        return None, False
+    return resolve_model(client, requested, thinking)
+
+
 async def _agent_web_send(client, prompt: str, timeout: float = 300.0,
-                          cid: str | None = None):
+                          cid: str | None = None, model=None,
+                          extended_thinking: bool = False):
     """Send one prompt to web Agent: StreamGenerate with
     userSelectedFeatureMode=40 (inner[49]). Live-proven cyc236ha
     2026-12-22 (exact reply, Remy goal created; a 7m17s coding task
     on Google's sandbox VM the same day). With cid, resume that
     conversation (follow-up turn, same VM working dir — proven
     manually 2026-12-22 via start_chat(metadata=[cid, ""])).
-    Returns (text, cid)."""
+    `model` (from _agent_model) rides start_chat(model=...), which
+    is where the library builds the model header; None = account
+    default. Returns (text, cid)."""
     _install_media_proxy()
-    chat = client.start_chat(metadata=[cid, ""]) if cid else client.start_chat()
+    chat_kwargs = {}
+    if cid:
+        chat_kwargs["metadata"] = [cid, ""]
+    if model is not None:
+        chat_kwargs["model"] = model
+    chat = client.start_chat(**chat_kwargs)
     token = _feature_ctx.set(AGENT_FEATURE_MODE)
     try:
-        resp = await asyncio.wait_for(chat.send_message(prompt), timeout=timeout)
+        send_kwargs = ({"extended_thinking": True}
+                       if extended_thinking else {})
+        resp = await asyncio.wait_for(
+            chat.send_message(prompt, **send_kwargs), timeout=timeout)
     finally:
         _feature_ctx.reset(token)
     return (resp.text or ""), (chat.cid or cid)
@@ -1503,7 +1544,8 @@ def _parse_part_hashes(text: str, parts: int):
 
 
 async def _agent_fetch_file(client, cid: str, name: str, out_dir,
-                            timeout: float = 600.0) -> dict:
+                            timeout: float = 600.0, model=None,
+                            extended_thinking: bool = False) -> dict:
     """Retrieve `name` from the Agent VM in conversation `cid` via
     the gzip+base64-chunk protocol. The Agent is given exact python3
     one-liners to run (no model arithmetic/slicing), each chunk is
@@ -1527,7 +1569,8 @@ async def _agent_fetch_file(client, cid: str, name: str, out_dir,
         "Reply with ONLY its output lines and nothing else.\n"
         "If the file does not exist, reply with ONLY: NOT_FOUND")
     text, _ = await _agent_web_send(client, meta_prompt,
-                                    timeout=timeout, cid=cid)
+                                    timeout=timeout, cid=cid, model=model,
+                                    extended_thinking=extended_thinking)
     meta = _parse_fetch_metadata(text)
     if meta is None:
         raise AgentFetchError(
@@ -1556,7 +1599,8 @@ async def _agent_fetch_file(client, cid: str, name: str, out_dir,
         f"{hash_cmd}\n"
         "Reply with ONLY its output lines and nothing else.")
     text, _ = await _agent_web_send(client, hash_prompt,
-                                    timeout=timeout, cid=cid)
+                                    timeout=timeout, cid=cid, model=model,
+                                    extended_thinking=extended_thinking)
     part_hashes = _parse_part_hashes(text, parts)
     if part_hashes is None:
         raise AgentFetchError(
@@ -1578,7 +1622,8 @@ async def _agent_fetch_file(client, cid: str, name: str, out_dir,
         for _attempt in range(_AGENT_FETCH_ATTEMPTS):
             try:
                 text, _ = await _agent_web_send(client, prompt,
-                                                timeout=timeout, cid=cid)
+                                                timeout=timeout, cid=cid, model=model,
+                                    extended_thinking=extended_thinking)
             except Exception:
                 continue    # transient stream errors (e.g. 1173) retry
             cand = _extract_part(text, i)
@@ -2115,8 +2160,11 @@ Output: compact JSON pointer on stdout, full response on disk.""")
         p.add_argument("-c", "--conversation", metavar="FILE", help="Conversation state file")
         p.add_argument("--new", action="store_true", dest="new_conv", help="Start fresh")
         # Model
-        p.add_argument("-m", "--model", choices=["flash","pro","thinking","lite","hydrogen","flash-lite"],
-                       help="Model: flash, pro, thinking, lite, hydrogen (web default), flash-lite")
+        p.add_argument("-m", "--model", choices=["flash","pro","thinking","lite","hydrogen","flash-lite","auto","helium","neon"],
+                       help="Model: flash, pro, thinking, lite, hydrogen (web default), "
+                            "flash-lite, auto (account default), helium/neon "
+                            "(Task-tab registered names, when the account offers them). "
+                            "Honoured by --agent-web/--agent-task/-file/--agent-fetch-file too")
         p.add_argument("--thinking", choices=["standard","plus","extended","low","medium","high"],
                        help="Thinking tier: standard/low, plus/medium, extended/high")
         # Image gen
@@ -2329,10 +2377,13 @@ Output: compact JSON pointer on stdout, full response on disk.""")
                 try:
                     client = _make_client(sid, ts)
                     await asyncio.wait_for(client.init(), timeout=90)
+                    _amodel, _aext = _agent_model(
+                        client, args.model, args.thinking)
                     ptr = await _agent_fetch_file(
                         client, args.agent_cid, args.agent_fetch_name,
                         args.out_dir or ".",
-                        timeout=max(30, args.agent_timeout))
+                        timeout=max(30, args.agent_timeout),
+                        model=_amodel, extended_thinking=_aext)
                 except AgentFetchError as e:
                     fail(e.code, str(e)[:500],
                          {"agent_web": True, "c": args.agent_cid,
@@ -2342,6 +2393,7 @@ Output: compact JSON pointer on stdout, full response on disk.""")
                          {"agent_web": True, "retry": False})
                 ptr["f"] = self._short(Path(ptr["f"]))
                 ptr["agent_web"] = True
+                ptr["model"] = friendly_model_label(_amodel)
                 ptr["t"] = round(time.time() - _t0, 1)
                 print(json.dumps(ptr))
                 return
@@ -2389,9 +2441,12 @@ Output: compact JSON pointer on stdout, full response on disk.""")
                 try:
                     client = _make_client(sid, ts)
                     await asyncio.wait_for(client.init(), timeout=90)
+                    _amodel, _aext = _agent_model(
+                        client, args.model, args.thinking)
                     text, cid = await _agent_web_send(
                         client, prompt, timeout=max(30, _task_timeout),
-                        cid=args.agent_cid)
+                        cid=args.agent_cid, model=_amodel,
+                        extended_thinking=_aext)
                 except Exception as e:
                     fail(_agent_error_kind(str(e)), str(e)[:300],
                          {"agent_web": True, "retry": False})
@@ -2402,6 +2457,7 @@ Output: compact JSON pointer on stdout, full response on disk.""")
                 ptr = _agent_task_pointer(
                     self._short(out_path), out_path.stat().st_size, cid,
                     time.time() - _t0, text)
+                ptr["model"] = friendly_model_label(_amodel)
                 print(json.dumps(ptr))
                 return
             if args.agent_web_prompt is not None:
@@ -2413,9 +2469,12 @@ Output: compact JSON pointer on stdout, full response on disk.""")
                 try:
                     client = _make_client(sid, ts)
                     await asyncio.wait_for(client.init(), timeout=90)
+                    _amodel, _aext = _agent_model(
+                        client, args.model, args.thinking)
                     text, cid = await _agent_web_send(
                         client, prompt, timeout=max(30, args.agent_timeout),
-                        cid=args.agent_cid)
+                        cid=args.agent_cid, model=_amodel,
+                        extended_thinking=_aext)
                 except Exception as e:
                     fail(_agent_error_kind(str(e)), str(e)[:300],
                          {"agent_web": True, "retry": False})
@@ -2430,7 +2489,9 @@ Output: compact JSON pointer on stdout, full response on disk.""")
                     out_path.write_text(text, encoding="utf-8")
                 print(json.dumps({"ok": True, "f": self._short(out_path),
                                   "s": out_path.stat().st_size, "agent_web": True,
-                                  "c": cid, "t": round(time.time() - _t0, 1)}))
+                                  "c": cid,
+                                  "model": friendly_model_label(_amodel),
+                                  "t": round(time.time() - _t0, 1)}))
                 return
             for _name, _id in (("pause", args.agent_pause_id),
                                ("resume", args.agent_resume_id),

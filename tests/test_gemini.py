@@ -1132,6 +1132,56 @@ class TestAgentTaskFiles(unittest.TestCase):
         asyncio.run(g._agent_web_send(client, "hi", timeout=5))
         self.assertEqual(state["metadata"], [None])
 
+    def test_agent_model_resolution(self):
+        # Regression 2026-12-23: agent sends ignored -m entirely.
+        class _M:
+            def __init__(self, name):
+                self.model_name = name
+                self.model_id = "id-" + name
+            def __str__(self): return self.model_name
+        class _Client:
+            def list_models(self):
+                return [_M("gemini-auto"), _M("gemini-helium"),
+                        _M("gemini-neon")]
+        c = _Client()
+        self.assertEqual(g._agent_model(c), (None, False))
+        self.assertEqual(g._agent_model(c, "auto"), (None, False))
+        self.assertEqual(g._agent_model(c, "helium"),
+                         ("gemini-helium", False))
+        self.assertEqual(g._agent_model(c, "neon"),
+                         ("gemini-neon", False))
+        self.assertEqual(g.friendly_model_label("gemini-helium"),
+                         "gemini-helium")
+        self.assertEqual(g.friendly_model_label(None), "default")
+
+    def test_agent_web_send_passes_model_and_thinking(self):
+        import asyncio
+        state = {}
+        class _Resp:
+            text = "ok"
+        class _Chat:
+            cid = "c_fake_task"
+            async def send_message(self, prompt, **kwargs):
+                state["send_kwargs"] = kwargs
+                return _Resp()
+        class _Client:
+            def start_chat(self, **kwargs):
+                state["chat_kwargs"] = kwargs
+                return _Chat()
+        text, cid = asyncio.run(g._agent_web_send(
+            _Client(), "hi", timeout=5, model="gemini-helium",
+            extended_thinking=True))
+        self.assertEqual((text, cid), ("ok", "c_fake_task"))
+        self.assertEqual(state["chat_kwargs"],
+                         {"model": "gemini-helium"})
+        self.assertEqual(state["send_kwargs"],
+                         {"extended_thinking": True})
+        # No model requested: start_chat gets no model kwarg at all
+        # (account default, and old fake clients keep working).
+        asyncio.run(g._agent_web_send(_Client(), "hi", timeout=5))
+        self.assertEqual(state["chat_kwargs"], {})
+        self.assertEqual(state["send_kwargs"], {})
+
     def test_fetch_reassembly_multipart(self):
         import asyncio, hashlib, tempfile
         import os as _os

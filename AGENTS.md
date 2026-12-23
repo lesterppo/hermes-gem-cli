@@ -59,6 +59,11 @@ gemini-cli --agent-skills          # ListManagedSkills cCSu7 []
 gemini-cli --agent-connectors      # ListCustomMcpServers SFvMZb [100,null,true,false]
 gemini-cli --agent-web "prompt"    # send: StreamGenerate featureMode 40
                                    # (inner[49]=40; creates Remy goal)
+                                   # -m/--thinking honoured (2026-12-23 fix;
+                                   # before, agent sends ignored -m and always
+                                   # used the account default). No -m = Auto,
+                                   # same as the web Task tab composer.
+                                   # Pointer JSON reports "model".
 gemini-cli --agent-web "more" --agent-cid <cid>   # follow-up turn, same VM
 gemini-cli --agent-task-file task.md -o reply.md  # long sandbox-VM task
                                    # (default --agent-timeout 1800; pointer
@@ -207,6 +212,11 @@ default; no Hydrogen name is exposed via WebAPI).
 -m flash-lite                   → lite+standard (web name for 3.5 Flash-Lite)
 -m hydrogen                     → auto (web name for 4 Hydrogen; WebAPI has
                                   no Hydrogen name, resolves to the default)
+-m auto                         → account default, no model header (safe on
+                                  localised registries, e.g. gemini-自動)
+-m helium / -m neon             → Task-tab registered names; resolve against
+                                  the live registry, clear Unknown-model
+                                  error (no send) when the account lacks them
 -m hydrogen --thinking high     → auto + extended_thinking (fixed 2026-11-16:
                                   Hydrogen has no Model-enum variant, so the
                                   high tier is carried as the library's
