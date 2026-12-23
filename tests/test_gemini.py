@@ -1208,6 +1208,36 @@ class TestAgentTaskFiles(unittest.TestCase):
                           "Running exact bash commands"])
         self.assertTrue(all(isinstance(p["t"], float) for p in progress))
 
+    def test_parse_upload_reply_unwraps_search_redirect(self):
+        sha = "a" * 64
+        text = (f"SHA256 {sha}\nSIZE 133613\n"
+                "tmpfiles.org [https://www.google.com/search?q="
+                "https://tmpfiles.org/wWAs4gGlWP6k/x.patch]"
+                "(https://www.google.com/search?q="
+                "https://tmpfiles.org/wWAs4gGlWP6k/x.patch)")
+        self.assertEqual(
+            g._parse_upload_reply(text),
+            ("https://tmpfiles.org/wWAs4gGlWP6k/x.patch", sha, 133613))
+        self.assertIsNone(g._parse_upload_reply("NOT_FOUND"))
+
+    def test_fetch_via_upload_with_confirm_turn(self):
+        import asyncio, hashlib, tempfile
+        data = b"patch-bytes" * 100
+        sha = hashlib.sha256(data).hexdigest()
+        reply = (f"SHA256 {sha}\nSIZE {len(data)}\n"
+                 "https://tmpfiles.org/AbCd1234/x.patch")
+        client, state = self._fake_client(
+            ["Are you sure you want to proceed with this action?",
+             reply])
+        with tempfile.TemporaryDirectory() as td:
+            ptr = asyncio.run(g._agent_fetch_file_upload(
+                client, "c_fake_task", "x.patch", td, timeout=5,
+                downloader=lambda url: data))
+            self.assertEqual(ptr["via"], "upload")
+            self.assertEqual(ptr["sha256"], sha)
+            with open(ptr["f"], "rb") as fh:
+                self.assertEqual(fh.read(), data)
+
     def test_fetch_reassembly_multipart(self):
         import asyncio, hashlib, tempfile
         import os as _os
@@ -1215,7 +1245,7 @@ class TestAgentTaskFiles(unittest.TestCase):
         client, state = self._fake_client(self._fetch_replies(data))
         with tempfile.TemporaryDirectory() as td:
             ptr = asyncio.run(g._agent_fetch_file(
-                client, "c_fake_task", "out.patch", td, timeout=5))
+                client, "c_fake_task", "out.patch", td, timeout=5, via="parts"))
             self.assertEqual(ptr["s"], len(data))
             self.assertGreaterEqual(ptr["parts"], 3)
             self.assertEqual(ptr["sha256"], hashlib.sha256(data).hexdigest())
@@ -1232,7 +1262,7 @@ class TestAgentTaskFiles(unittest.TestCase):
             self._fetch_replies(data, corrupt_part=2))
         with tempfile.TemporaryDirectory() as td:
             ptr = asyncio.run(g._agent_fetch_file(
-                client, "c_fake_task", "out.bin", td, timeout=5))
+                client, "c_fake_task", "out.bin", td, timeout=5, via="parts"))
             self.assertEqual(Path(ptr["f"]).read_bytes(), data)
 
     def test_fetch_sha_mismatch_writes_nothing(self):
@@ -1243,7 +1273,7 @@ class TestAgentTaskFiles(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             with self.assertRaises(g.AgentFetchError):
                 asyncio.run(g._agent_fetch_file(
-                    client, "c_fake_task", "out.bin", td, timeout=5))
+                    client, "c_fake_task", "out.bin", td, timeout=5, via="parts"))
             self.assertEqual(list(Path(td).iterdir()), [])
 
     def test_fetch_missing_file_and_oversize(self):
@@ -1252,14 +1282,14 @@ class TestAgentTaskFiles(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             with self.assertRaises(g.AgentFetchError):
                 asyncio.run(g._agent_fetch_file(
-                    client, "c_fake_task", "nope.patch", td, timeout=5))
+                    client, "c_fake_task", "nope.patch", td, timeout=5, via="parts"))
         big = 12000 * 65
         client, _ = self._fake_client(
             [f"SHA256 {'ab' * 32}\nSIZE {big}\nGZB64 {big}"])
         with tempfile.TemporaryDirectory() as td:
             with self.assertRaises(g.AgentFetchError) as cm:
                 asyncio.run(g._agent_fetch_file(
-                    client, "c_fake_task", "big.bin", td, timeout=5))
+                    client, "c_fake_task", "big.bin", td, timeout=5, via="parts"))
             self.assertIn(str(big), str(cm.exception))
 
     def test_agent_task_pointer_files_field(self):

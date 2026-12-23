@@ -1578,11 +1578,104 @@ def _parse_part_hashes(text: str, parts: int):
     return out
 
 
+def _parse_upload_reply(text: str):
+    """(url, sha256, size) from an upload-fetch reply, or None.
+    The Agent may wrap the URL in a google.com/search?q= redirect
+    link (live 2026-12-23) — unwrap that first."""
+    t = text or ""
+    m = re.search(r"google\.com/search\?q=(https?://[^\s\)\]]+)", t)
+    if m:
+        t = m.group(1) + "\n" + t
+    url = re.search(r"https://tmpfiles\.org/[A-Za-z0-9]+/[^\s\)\]]+", t)
+    sha = re.search(r"(?m)^\s*SHA256\s+([0-9a-fA-F]{64})\s*$", t)
+    size = re.search(r"(?m)^\s*SIZE\s+(\d+)\s*$", t)
+    if not (url and sha and size):
+        return None
+    return url.group(0), sha.group(1).lower(), int(size.group(1))
+
+
+def _download_tmpfiles(url: str) -> bytes:
+    """Download a tmpfiles.org upload: the landing page carries a
+    tokenised /dl/<ts>.<hash>/<id>/<name> href; fetch that."""
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        page = r.read().decode("utf-8", "replace")
+    m = re.search(r'href="(https://tmpfiles\.org/dl/[^"]+)"', page)
+    if not m:
+        raise AgentFetchError(f"no /dl/ link on tmpfiles page {url}")
+    req = urllib.request.Request(m.group(1),
+                                 headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        return r.read()
+
+
+async def _agent_fetch_file_upload(client, cid: str, name: str, out_dir,
+                                   timeout: float = 600.0, model=None,
+                                   extended_thinking: bool = False,
+                                   downloader=None) -> dict:
+    """Retrieve `name` by having the Agent VM upload it to
+    tmpfiles.org (anonymous, auto-deletes ~60 min) and downloading
+    it driver-side, sha256+size verified before writing. One Agent
+    turn (+ one confirmation turn: external upload triggers an
+    action card, live 2026-12-23) vs N base64 part turns — 133,613 B
+    patch fetched hash-exact in ~40s vs 261s/4 parts. 0x0.st is
+    reset by the VM egress; tmpfiles works. Only for files safe to
+    expose on a public host briefly (e.g. public-repo patches);
+    --agent-fetch-via parts keeps the in-conversation route.
+    Raises AgentFetchError (nothing written) on failure."""
+    cmd = (
+        f"sha256sum {name}; stat -c 'SIZE %s' {name}; "
+        f"curl -s -F file=@{name} https://tmpfiles.org/api/v1/upload")
+    prompt = (
+        f"Retrieve a file you produced earlier in this conversation: {name}\n"
+        "Yes, I confirm the external upload. Run exactly this command:\n"
+        f"{cmd}\n"
+        "Reply with ONLY: the SHA256 line (relabelled 'SHA256 <hex>'), "
+        "the SIZE line, and the upload URL from the JSON response. "
+        "Nothing else.\n"
+        "If the file does not exist, reply with ONLY: NOT_FOUND")
+    text, _ = await _agent_web_send(client, prompt, timeout=timeout,
+                                    cid=cid, model=model,
+                                    extended_thinking=extended_thinking)
+    parsed = _parse_upload_reply(text)
+    if parsed is None and "sure you want to proceed" in (text or ""):
+        text, _ = await _agent_web_send(
+            client,
+            "Yes, I confirm. Run the command from my previous message "
+            "and reply with ONLY the SHA256 line, SIZE line and upload URL.",
+            timeout=timeout, cid=cid, model=model,
+            extended_thinking=extended_thinking)
+        parsed = _parse_upload_reply(text)
+    if parsed is None:
+        raise AgentFetchError(
+            f"upload reply unparseable for {name!r}: {text[:200]!r}")
+    url, sha256, size = parsed
+    data = await asyncio.to_thread(downloader or _download_tmpfiles, url)
+    if len(data) != size:
+        raise AgentFetchError(
+            f"size mismatch for {name!r}: got {len(data)} bytes, "
+            f"expected {size}; nothing written")
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != sha256:
+        raise AgentFetchError(
+            f"sha256 mismatch for {name!r}: got {digest}, "
+            f"expected {sha256}; nothing written")
+    out_path = Path(out_dir) / Path(name).name
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(data)
+    return {"ok": True, "f": str(out_path), "s": len(data),
+            "sha256": digest, "via": "upload", "url": url, "c": cid}
+
+
 async def _agent_fetch_file(client, cid: str, name: str, out_dir,
                             timeout: float = 600.0, model=None,
-                            extended_thinking: bool = False) -> dict:
-    """Retrieve `name` from the Agent VM in conversation `cid` via
-    the gzip+base64-chunk protocol. The Agent is given exact python3
+                            extended_thinking: bool = False,
+                            via: str = "auto") -> dict:
+    """Retrieve `name` from the Agent VM in conversation `cid`.
+    via="auto" (default): tmpfiles upload route first (one turn,
+    hash-verified), gzip+base64 parts as fallback. via="upload" /
+    "parts" force one route. Parts protocol: The Agent is given exact python3
     one-liners to run (no model arithmetic/slicing), each chunk is
     sha256-verified on arrival with up to _AGENT_FETCH_ATTEMPTS
     attempts per part (LLM transcription of long base64 is lossy —
@@ -1591,6 +1684,15 @@ async def _agent_fetch_file(client, cid: str, name: str, out_dir,
     are verified before writing anything. Raises AgentFetchError
     (nothing written) on failure. Returns the pointer dict
     (ok/f/s/sha256/parts/c)."""
+    if via in ("auto", "upload"):
+        try:
+            return await _agent_fetch_file_upload(
+                client, cid, name, out_dir, timeout=timeout,
+                model=model, extended_thinking=extended_thinking)
+        except AgentFetchError:
+            if via == "upload":
+                raise
+            # auto: fall through to the in-conversation parts route
     meta_cmd = (
         "python3 -c \"import base64,gzip,hashlib;"
         f"d=open('{name}','rb').read();"
@@ -2287,7 +2389,13 @@ Output: compact JSON pointer on stdout, full response on disk.""")
                             "conversation (retrieve with --agent-fetch-file)")
         p.add_argument("--agent-fetch-file", dest="agent_fetch_name", metavar="NAME",
                        help="Retrieve NAME from the Agent VM in --agent-cid "
-                            "conversation via verified base64 chunks")
+                            "conversation, sha256-verified (see --agent-fetch-via)")
+        p.add_argument("--agent-fetch-via", dest="agent_fetch_via",
+                       choices=["auto", "upload", "parts"], default="auto",
+                       help="Fetch route: auto = tmpfiles upload then base64 "
+                            "parts fallback (default); upload = VM uploads to "
+                            "tmpfiles.org (public host, ~60min); parts = "
+                            "in-conversation gzip+base64 only")
         p.add_argument("--out-dir", dest="out_dir", metavar="DIR",
                        help="Directory for --agent-fetch-file output (default cwd)")
         p.add_argument("--agent-list", action="store_true", dest="agent_list",
@@ -2418,7 +2526,8 @@ Output: compact JSON pointer on stdout, full response on disk.""")
                         client, args.agent_cid, args.agent_fetch_name,
                         args.out_dir or ".",
                         timeout=max(30, args.agent_timeout),
-                        model=_amodel, extended_thinking=_aext)
+                        model=_amodel, extended_thinking=_aext,
+                        via=args.agent_fetch_via)
                 except AgentFetchError as e:
                     fail(e.code, str(e)[:500],
                          {"agent_web": True, "c": args.agent_cid,
