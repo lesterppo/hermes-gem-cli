@@ -1182,6 +1182,32 @@ class TestAgentTaskFiles(unittest.TestCase):
         self.assertEqual(state["chat_kwargs"], {})
         self.assertEqual(state["send_kwargs"], {})
 
+    def test_agent_web_send_captures_progress_labels(self):
+        # Task turns stream progress labels in `thoughts`; only the
+        # final label survives post-hoc, so capture live, deduped.
+        import asyncio
+        class _Chunk:
+            def __init__(self, text, thoughts=""):
+                self.text = text
+                self.thoughts = thoughts
+        class _Chat:
+            cid = "c_fake_task"
+            async def send_message_stream(self, prompt, **kwargs):
+                yield _Chunk("", "Preparing your command execution")
+                yield _Chunk("partial", "Preparing your command execution")
+                yield _Chunk("done", "Running exact bash commands")
+        class _Client:
+            def start_chat(self, **kwargs):
+                return _Chat()
+        progress = []
+        text, cid = asyncio.run(g._agent_web_send(
+            _Client(), "hi", timeout=5, progress=progress))
+        self.assertEqual((text, cid), ("done", "c_fake_task"))
+        self.assertEqual([p["label"] for p in progress],
+                         ["Preparing your command execution",
+                          "Running exact bash commands"])
+        self.assertTrue(all(isinstance(p["t"], float) for p in progress))
+
     def test_fetch_reassembly_multipart(self):
         import asyncio, hashlib, tempfile
         import os as _os

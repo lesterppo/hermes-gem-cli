@@ -1422,7 +1422,8 @@ def _agent_model(client, requested: str | None = None,
 
 async def _agent_web_send(client, prompt: str, timeout: float = 300.0,
                           cid: str | None = None, model=None,
-                          extended_thinking: bool = False):
+                          extended_thinking: bool = False,
+                          progress: list | None = None):
     """Send one prompt to web Agent: StreamGenerate with
     userSelectedFeatureMode=40 (inner[49]). Live-proven cyc236ha
     2026-12-22 (exact reply, Remy goal created; a 7m17s coding task
@@ -1431,7 +1432,19 @@ async def _agent_web_send(client, prompt: str, timeout: float = 300.0,
     manually 2026-12-22 via start_chat(metadata=[cid, ""])).
     `model` (from _agent_model) rides start_chat(model=...), which
     is where the library builds the model header; None = account
-    default. Returns (text, cid)."""
+    default. Returns (text, cid).
+
+    Progress / chain-of-thought: Task turns stream short progress
+    labels in candidate[37] (`thoughts`, e.g. "Preparing your
+    command execution on the system", "Running exact bash commands
+    to check output verification" — live 2026-12-23). They are NOT
+    a full CoT and only the final label survives post-hoc
+    (--fetch-latest thoughts; --read-chat serves only the latest
+    turn for Agent conversations), so capture them live: when
+    `progress` is a list, stream the turn and append
+    {"t": elapsed_s, "label": ...} per new label. Falls back to
+    plain send_message when the chat object has no stream method
+    (fake clients in tests)."""
     _install_media_proxy()
     chat_kwargs = {}
     if cid:
@@ -1443,11 +1456,33 @@ async def _agent_web_send(client, prompt: str, timeout: float = 300.0,
     try:
         send_kwargs = ({"extended_thinking": True}
                        if extended_thinking else {})
-        resp = await asyncio.wait_for(
-            chat.send_message(prompt, **send_kwargs), timeout=timeout)
+        stream = getattr(chat, "send_message_stream", None)
+        if progress is not None and stream is not None:
+            resp = None
+            seen = set()
+            t0 = time.monotonic()
+
+            async def _drain():
+                nonlocal resp
+                async for chunk in stream(prompt, **send_kwargs):
+                    resp = chunk
+                    label = (getattr(chunk, "thoughts", "") or "").strip()
+                    if label and label not in seen:
+                        seen.add(label)
+                        progress.append({
+                            "t": round(time.monotonic() - t0, 1),
+                            "label": label})
+            await asyncio.wait_for(_drain(), timeout=timeout)
+        else:
+            resp = await asyncio.wait_for(
+                chat.send_message(prompt, **send_kwargs), timeout=timeout)
+            if progress is not None:
+                label = (getattr(resp, "thoughts", "") or "").strip()
+                if label:
+                    progress.append({"t": None, "label": label})
     finally:
         _feature_ctx.reset(token)
-    return (resp.text or ""), (chat.cid or cid)
+    return ((resp.text or "") if resp else ""), (chat.cid or cid)
 
 
 # ── Agent task files: [file-tag:] markers + base64 retrieval ──────
@@ -2443,10 +2478,11 @@ Output: compact JSON pointer on stdout, full response on disk.""")
                     await asyncio.wait_for(client.init(), timeout=90)
                     _amodel, _aext = _agent_model(
                         client, args.model, args.thinking)
+                    _progress: list = []
                     text, cid = await _agent_web_send(
                         client, prompt, timeout=max(30, _task_timeout),
                         cid=args.agent_cid, model=_amodel,
-                        extended_thinking=_aext)
+                        extended_thinking=_aext, progress=_progress)
                 except Exception as e:
                     fail(_agent_error_kind(str(e)), str(e)[:300],
                          {"agent_web": True, "retry": False})
@@ -2458,6 +2494,13 @@ Output: compact JSON pointer on stdout, full response on disk.""")
                     self._short(out_path), out_path.stat().st_size, cid,
                     time.time() - _t0, text)
                 ptr["model"] = friendly_model_label(_amodel)
+                if _progress:
+                    _trace = out_path.with_suffix(".progress.json")
+                    _trace.write_text(json.dumps(
+                        {"cid": cid, "progress": _progress},
+                        ensure_ascii=False, indent=2), encoding="utf-8")
+                    ptr["progress"] = self._short(_trace)
+                    ptr["progress_steps"] = len(_progress)
                 print(json.dumps(ptr))
                 return
             if args.agent_web_prompt is not None:
